@@ -128,7 +128,7 @@ export function DropZone({ onFileSelected, accept = 'video/*', className }: Drop
             Drop your video here, or click to browse
           </p>
           <p className="text-xs text-muted-foreground">
-            Supports MP4, WebM, AVI, MOV and more
+            Supports MP4, WebM, MOV and more
           </p>
         </div>
       )}

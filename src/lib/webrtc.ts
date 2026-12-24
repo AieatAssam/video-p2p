@@ -1,298 +1,297 @@
 /**
  * WebRTC peer-to-peer file sharing module.
- * Uses manual SDP signaling (copy-paste offer/answer strings between peers).
+ *
+ * There is no signaling server: the sender copies an invite code to the
+ * receiver, who sends a reply code back. Each code holds the full session
+ * description, network candidates included.
  */
 
-import type { ConnectionState, TransferProgress, MediaFile } from '../types';
+import type { ConnectionState, TransferProgress } from '../types';
 
-const CHUNK_SIZE = 16 * 1024; // 16KB
-const STUN_SERVER: RTCConfiguration = {
+const CHUNK_SIZE = 64 * 1024; // largest message size every browser accepts
+const READ_SIZE = 4 * 1024 * 1024; // how much of the file to load at a time
+const MAX_BUFFERED = 8 * 1024 * 1024; // pause sending above this; browsers fail at 16 MB
+const ICE_GATHERING_TIMEOUT_MS = 5000;
+const RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
 };
 
-/**
- * Manages a WebRTC peer connection for P2P file transfer with manual SDP signaling.
- */
+const IDLE_PROGRESS: TransferProgress = { bytes: 0, total: 0, speed: 0, eta: 0, state: 'idle' };
+
+/** Packs a session description into one line that survives chat apps and email. */
+export function encodeSignal(description: { type: string; sdp?: string }): string {
+  return btoa(JSON.stringify({ type: description.type, sdp: description.sdp ?? '' }));
+}
+
+export function decodeSignal(code: string, expected: 'offer' | 'answer'): RTCSessionDescriptionInit {
+  let parsed: { type?: unknown; sdp?: unknown };
+  try {
+    parsed = JSON.parse(atob(code.replace(/\s+/g, '')));
+  } catch {
+    throw new Error('That code is incomplete or damaged. Copy the whole code and paste it again.');
+  }
+  if (typeof parsed?.sdp !== 'string' || (parsed.type !== 'offer' && parsed.type !== 'answer')) {
+    throw new Error('That is not a sharing code.');
+  }
+  if (parsed.type !== expected) {
+    throw new Error(
+      expected === 'offer'
+        ? 'That is a reply code. Paste the invite code from the sender here.'
+        : 'That is an invite code. Paste the reply code from the receiver here.'
+    );
+  }
+  return { type: parsed.type, sdp: parsed.sdp };
+}
+
+/** One peer connection that sends or receives one file. */
 export class WebRTCShare {
   private pc: RTCPeerConnection | null = null;
   private dataChannel: RTCDataChannel | null = null;
   private state: ConnectionState = 'idle';
-  private progress: TransferProgress = {
-    bytes: 0,
-    total: 0,
-    speed: 0,
-    eta: 0,
-    state: 'idle',
-  };
+  private progress: TransferProgress = { ...IDLE_PROGRESS };
 
-  // Receive buffer
+  private incoming: { name: string; size: number; type: string } | null = null;
   private receivedChunks: ArrayBuffer[] = [];
-  private receivedFileInfo: { name: string; size: number; type: string } | null = null;
   private receivedBytes = 0;
+  private receivedFile: File | null = null;
   private transferStartTime = 0;
 
-  constructor() {
-    // Create a peer connection up front so cleanup/addIceCandidate always have
-    // something to work with even if the connection was never initiated.
-    this.pc = new RTCPeerConnection(STUN_SERVER);
-    this.state = 'idle';
-  }
+  /** Settles the send in progress: called on acknowledgement or failure. */
+  private settleSend: ((error?: Error) => void) | null = null;
 
-  /** Get the current connection state. */
+  /** @param onChange called whenever state or progress changes */
+  constructor(private onChange: () => void = () => {}) {}
+
   getState(): ConnectionState {
     return this.state;
   }
 
-  /** Check if the peer connection is established and ready. */
   isConnected(): boolean {
     return this.state === 'connected';
   }
 
-  /** Get the current transfer progress. */
   getTransferProgress(): TransferProgress {
     return { ...this.progress };
   }
 
+  /** The received file, once the transfer is complete. */
+  getReceivedFile(): File | null {
+    return this.receivedFile;
+  }
+
   /**
-   * Create an SDP offer to initiate a connection.
-   * State: idle -> creating-offer -> waiting-answer
-   * @returns The SDP offer string to send to the remote peer.
+   * Sender, step 1. State: idle -> creating-offer -> waiting-answer
+   * @returns the invite code for the receiver
    */
   async createOffer(): Promise<string> {
-    this.state = 'creating-offer';
-    this.pc = new RTCPeerConnection(STUN_SERVER);
-    this.attachPeerListeners();
-
-    this.dataChannel = this.pc.createDataChannel('filetransfer');
-    this.attachDataChannelListeners();
-
-    const offer = await this.pc.createOffer();
-    await this.pc.setLocalDescription(offer);
-
-    this.state = 'waiting-answer';
-    return offer.sdp ?? '';
+    const pc = this.openPeer();
+    this.setState('creating-offer');
+    this.attachDataChannel(pc.createDataChannel('filetransfer'));
+    await pc.setLocalDescription(await pc.createOffer());
+    const code = await this.finishDescription(pc);
+    this.setState('waiting-answer');
+    return code;
   }
 
   /**
-   * Accept a received SDP offer, create and return an answer.
-   * State: idle -> connecting
-   * @param sdp - The SDP offer string received from the remote peer.
-   * @returns The SDP answer string to send back.
+   * Receiver. State: idle -> connecting
+   * @param code the sender's invite code
+   * @returns the reply code for the sender
    */
-  async receiveOffer(sdp: string): Promise<string> {
-    this.pc = new RTCPeerConnection(STUN_SERVER);
-    this.attachPeerListeners();
-
-    this.pc.ondatachannel = (event: RTCDataChannelEvent) => {
-      this.dataChannel = event.channel;
-      this.attachDataChannelListeners();
-    };
-
-    const offer = new RTCSessionDescription({ type: 'offer', sdp });
-    await this.pc.setRemoteDescription(offer);
-
-    const answer = await this.pc.createAnswer();
-    await this.pc.setLocalDescription(answer);
-
-    this.state = 'connecting';
-    return answer.sdp ?? '';
+  async receiveOffer(code: string): Promise<string> {
+    const offer = decodeSignal(code, 'offer');
+    const pc = this.openPeer();
+    pc.ondatachannel = (event) => this.attachDataChannel(event.channel);
+    await pc.setRemoteDescription(offer);
+    await pc.setLocalDescription(await pc.createAnswer());
+    const reply = await this.finishDescription(pc);
+    if (this.state === 'idle') this.setState('connecting');
+    return reply;
   }
 
   /**
-   * Accept a received SDP answer to complete the handshake.
-   * State: waiting-answer -> connecting
-   * @param sdp - The SDP answer string received from the remote peer.
+   * Sender, step 2. State: waiting-answer -> connecting
+   * @param code the receiver's reply code
    */
-  async acceptAnswer(sdp: string): Promise<void> {
-    const answer = new RTCSessionDescription({ type: 'answer', sdp });
-    await this.pc!.setRemoteDescription(answer);
-    this.state = 'connecting';
+  async acceptAnswer(code: string): Promise<void> {
+    if (!this.pc) throw new Error('Create an invite code first.');
+    await this.pc.setRemoteDescription(decodeSignal(code, 'answer'));
+    if (this.state === 'waiting-answer') this.setState('connecting');
   }
 
   /**
-   * Add a remote ICE candidate manually (copy-paste signaling model).
-   * @param candidate - The ICE candidate string received from the remote peer.
+   * Sends a file as a JSON header followed by binary chunks. Resolves once the
+   * receiver confirms it has every byte.
    */
-  addIceCandidate(candidate: string): void {
-    if (!this.pc) return;
-    this.pc.addIceCandidate(new RTCIceCandidate({ candidate }));
-  }
+  async sendFile(file: File): Promise<void> {
+    const channel = this.dataChannel;
+    if (this.state !== 'connected' || !channel) throw new Error('not connected');
 
-  /**
-   * Send a file over the established peer connection.
-   * Sends a JSON header followed by binary chunks.
-   * @param file - The file to send.
-   * @throws Error if not connected.
-   */
-  async sendFile(file: MediaFile): Promise<void> {
-    if (this.state !== 'connected') {
-      throw new Error('not connected');
-    }
-
-    this.state = 'receiving';
-    this.progress = {
-      bytes: 0,
-      total: file.size,
-      speed: 0,
-      eta: 0,
-      state: 'receiving',
-    };
-    this.transferStartTime = Date.now();
-
-    // Send file header as JSON
-    const header = JSON.stringify({
-      type: 'file-header',
-      name: file.name,
-      size: file.size,
-      mimeType: file.type,
+    const settled = new Promise<void>((resolve, reject) => {
+      this.settleSend = (error) => {
+        this.settleSend = null;
+        if (error) reject(error);
+        else resolve();
+      };
     });
-    this.dataChannel!.send(header);
+    settled.catch(() => {}); // may fail while we are still sending, below
 
-    // Send file data in 16KB chunks
-    const data = new Uint8Array(file.data);
-    let offset = 0;
+    this.startProgress(file.size);
+    channel.send(
+      JSON.stringify({ type: 'file-header', name: file.name, size: file.size, mimeType: file.type })
+    );
 
-    while (offset < data.length) {
-      const end = Math.min(offset + CHUNK_SIZE, data.length);
-      const chunk = data.slice(offset, end);
-      this.dataChannel!.send(chunk.buffer as ArrayBuffer);
-      offset = end;
-
-      this.progress.bytes = offset;
-      const elapsed = (Date.now() - this.transferStartTime) / 1000;
-      this.progress.speed = elapsed > 0 ? Math.round(offset / elapsed) : 0;
-      this.progress.eta =
-        this.progress.speed > 0
-          ? Math.round((file.size - offset) / this.progress.speed)
-          : 0;
+    for (let offset = 0; offset < file.size && this.settleSend; offset += READ_SIZE) {
+      const block = await file.slice(offset, offset + READ_SIZE).arrayBuffer();
+      for (let at = 0; at < block.byteLength; at += CHUNK_SIZE) {
+        if (channel.bufferedAmount > MAX_BUFFERED) await this.waitForDrain(channel, settled);
+        if (!this.settleSend) return settled;
+        channel.send(block.slice(at, at + CHUNK_SIZE));
+        this.updateProgress(offset + Math.min(at + CHUNK_SIZE, block.byteLength) - channel.bufferedAmount);
+      }
     }
 
-    this.state = 'complete';
-    this.progress.state = 'complete';
-    this.progress.bytes = file.size;
+    await settled;
+    this.updateProgress(file.size);
+    this.setState('complete');
   }
 
-  /**
-   * Clean up the peer connection and reset state.
-   * Safe to call multiple times.
-   */
+  /** Closes the connection and resets. Safe to call more than once. */
   cleanup(): void {
-    if (this.state === 'idle' && !this.pc) return;
+    this.closePeer();
+    this.receivedFile = null;
+    this.progress = { ...IDLE_PROGRESS };
+    this.setState('idle');
+  }
 
+  // ---------------------------------------------------------------------------
+
+  private setState(state: ConnectionState) {
+    this.state = state;
+    this.progress.state = state;
+    this.onChange();
+  }
+
+  private fail(message: string) {
+    if (this.state === 'idle' || this.state === 'complete' || this.state === 'error') return;
+    this.progress.error = message;
+    this.setState('error');
+    this.settleSend?.(new Error(message));
+  }
+
+  private openPeer(): RTCPeerConnection {
+    this.closePeer();
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    this.pc = pc;
+    pc.addEventListener('connectionstatechange', () => {
+      if (this.pc !== pc || pc.connectionState !== 'failed') return;
+      // The receiver starts looking for the sender as soon as the reply code
+      // exists, and gives up before a person has had time to deliver it. The
+      // connection still comes up once the sender answers, so keep waiting.
+      if (this.state === 'connecting' && !this.dataChannel) return;
+      this.fail('Could not connect. A firewall or strict network may be blocking direct connections.');
+    });
+    return pc;
+  }
+
+  private closePeer() {
+    this.settleSend?.(new Error('Transfer cancelled'));
     if (this.dataChannel) {
       this.dataChannel.onopen = null;
       this.dataChannel.onmessage = null;
       this.dataChannel.onclose = null;
-      this.dataChannel.onerror = null;
       this.dataChannel.close();
       this.dataChannel = null;
     }
-
-    if (this.pc) {
-      this.pc.ondatachannel = null;
-      this.pc.removeEventListener('icecandidate', this.handleIceCandidate);
-      this.pc.removeEventListener('connectionstatechange', this.handleConnectionStateChange);
-      this.pc.close();
-      this.pc = null;
-    }
-
-    this.state = 'idle';
-    this.progress = {
-      bytes: 0,
-      total: 0,
-      speed: 0,
-      eta: 0,
-      state: 'idle',
-    };
+    this.pc?.close();
+    this.pc = null;
+    this.incoming = null;
     this.receivedChunks = [];
-    this.receivedFileInfo = null;
     this.receivedBytes = 0;
-    this.transferStartTime = 0;
   }
 
-  // ---------------------------------------------------------------------------
-  // Private helpers
-  // ---------------------------------------------------------------------------
-
-  private attachPeerListeners(): void {
-    if (!this.pc) return;
-    this.pc.addEventListener('icecandidate', this.handleIceCandidate);
-    this.pc.addEventListener('connectionstatechange', this.handleConnectionStateChange);
-  }
-
-  private attachDataChannelListeners(): void {
-    if (!this.dataChannel) return;
-    this.dataChannel.binaryType = 'arraybuffer';
-    this.dataChannel.onopen = () => {
-      this.state = 'connected';
-      this.progress.state = 'connected';
-    };
-    this.dataChannel.onmessage = (event: MessageEvent) => {
-      this.onDataChannelMessage(event);
-    };
-  }
-
-  private handleIceCandidate = (event: RTCPeerConnectionIceEvent): void => {
-    // In the manual-copy signaling model, ICE candidates are exchanged via
-    // addIceCandidate() rather than automatically. No-op here.
-  };
-
-  private handleConnectionStateChange = (): void => {
-    if (!this.pc) return;
-    const connState = this.pc.connectionState;
-    if (connState === 'connected') {
-      this.state = 'connected';
-      this.progress.state = 'connected';
-    } else if (connState === 'disconnected' || connState === 'failed') {
-      this.state = 'idle';
-      this.progress.state = 'idle';
+  /** Waits for network candidates, which must be part of the copied code. */
+  private async finishDescription(pc: RTCPeerConnection): Promise<string> {
+    if (pc.iceGatheringState !== 'complete') {
+      await new Promise<void>((resolve) => {
+        const timeout = setTimeout(resolve, ICE_GATHERING_TIMEOUT_MS);
+        pc.addEventListener('icegatheringstatechange', () => {
+          if (pc.iceGatheringState !== 'complete') return;
+          clearTimeout(timeout);
+          resolve();
+        });
+      });
     }
-  };
+    if (this.pc !== pc || !pc.localDescription) throw new Error('Connection cancelled');
+    return encodeSignal(pc.localDescription);
+  }
 
-  private onDataChannelMessage(event: MessageEvent): void {
-    if (typeof event.data === 'string') {
-      // JSON message — expect file header
+  private attachDataChannel(channel: RTCDataChannel) {
+    this.dataChannel = channel;
+    channel.binaryType = 'arraybuffer';
+    channel.bufferedAmountLowThreshold = MAX_BUFFERED / 4;
+    channel.onopen = () => this.setState('connected');
+    channel.onmessage = (event) => this.handleMessage(event.data);
+    channel.onclose = () => this.fail('The other side disconnected before the transfer finished.');
+  }
+
+  private async waitForDrain(channel: RTCDataChannel, settled: Promise<void>): Promise<void> {
+    const drained = new Promise<void>((resolve) =>
+      channel.addEventListener('bufferedamountlow', () => resolve(), { once: true })
+    );
+    await Promise.race([drained, settled]);
+  }
+
+  private startProgress(total: number) {
+    this.transferStartTime = Date.now();
+    this.progress = { ...IDLE_PROGRESS, total };
+    this.setState('receiving');
+  }
+
+  private updateProgress(bytes: number) {
+    const elapsed = (Date.now() - this.transferStartTime) / 1000;
+    const speed = elapsed > 0 ? Math.round(bytes / elapsed) : 0;
+    this.progress.bytes = Math.max(0, bytes);
+    this.progress.speed = Math.max(0, speed);
+    this.progress.eta = speed > 0 ? Math.round((this.progress.total - bytes) / speed) : 0;
+    this.onChange();
+  }
+
+  private handleMessage(data: unknown) {
+    if (typeof data === 'string') {
+      let message: { type?: string; name?: string; size?: number; mimeType?: string };
       try {
-        const msg = JSON.parse(event.data);
-        if (msg.type === 'file-header') {
-          this.receivedFileInfo = {
-            name: msg.name,
-            size: msg.size,
-            type: msg.type,
-          };
-          this.receivedChunks = [];
-          this.receivedBytes = 0;
-          this.state = 'receiving';
-          this.progress = {
-            bytes: 0,
-            total: msg.size,
-            speed: 0,
-            eta: 0,
-            state: 'receiving',
-          };
-          this.transferStartTime = Date.now();
-        }
+        message = JSON.parse(data);
       } catch {
-        // Not valid JSON — ignore
+        return;
       }
-    } else if (event.data instanceof ArrayBuffer) {
-      // Binary chunk
-      this.receivedChunks.push(event.data);
-      this.receivedBytes += event.data.byteLength;
-
-      this.progress.bytes = this.receivedBytes;
-      const elapsed = (Date.now() - this.transferStartTime) / 1000;
-      this.progress.speed = elapsed > 0 ? Math.round(this.receivedBytes / elapsed) : 0;
-      this.progress.eta =
-        this.progress.speed > 0
-          ? Math.round((this.progress.total - this.receivedBytes) / this.progress.speed)
-          : 0;
-
-      // Check if transfer is complete
-      if (this.receivedFileInfo && this.receivedBytes >= this.receivedFileInfo.size) {
-        this.state = 'complete';
-        this.progress.state = 'complete';
+      if (message.type === 'file-received') {
+        this.settleSend?.();
+      } else if (message.type === 'file-header') {
+        this.incoming = {
+          name: message.name || 'video.mp4',
+          size: message.size ?? 0,
+          type: message.mimeType ?? '',
+        };
+        this.receivedChunks = [];
+        this.receivedBytes = 0;
+        this.startProgress(this.incoming.size);
+        this.finishReceivingIfDone();
       }
+    } else if (data instanceof ArrayBuffer && this.incoming) {
+      this.receivedChunks.push(data);
+      this.receivedBytes += data.byteLength;
+      this.updateProgress(this.receivedBytes);
+      this.finishReceivingIfDone();
     }
+  }
+
+  private finishReceivingIfDone() {
+    if (!this.incoming || this.receivedBytes < this.incoming.size) return;
+    this.receivedFile = new File(this.receivedChunks, this.incoming.name, { type: this.incoming.type });
+    this.incoming = null;
+    this.receivedChunks = [];
+    this.dataChannel?.send(JSON.stringify({ type: 'file-received' }));
+    this.setState('complete');
   }
 }

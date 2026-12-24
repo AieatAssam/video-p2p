@@ -40,7 +40,6 @@ export type FilterPreset =
   | 'sepia'
   | 'invert'
   | 'vintage'
-  | 'vignette'
   | 'night-vision';
 
 export interface BlurParams {
@@ -102,20 +101,6 @@ export interface Effect {
   enabled: boolean;
 }
 
-export interface ProgressEvent {
-  percent: number;
-  frames: number;
-  speed: string;
-  time: number;
-}
-
-export interface ProcessResult {
-  outputName: string;
-  data?: Uint8Array;
-  duration: number;
-  messages?: string[];
-}
-
 export type ConnectionState =
   | 'idle'
   | 'creating-offer'
@@ -133,13 +118,6 @@ export interface TransferProgress {
   eta: number;
   state: ConnectionState;
   error?: string;
-}
-
-export interface MediaFile {
-  name: string;
-  data: ArrayBuffer;
-  type: string;
-  size: number;
 }
 
 export interface LogEntry {

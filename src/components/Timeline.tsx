@@ -58,33 +58,33 @@ export function Timeline({
     [getPositionFromEvent, isDraggingTrimStart, isDraggingTrimEnd, onSeek, onLog]
   );
 
-  const handleTrimStartMouseDown = useCallback(
-    (e: React.MouseEvent) => {
+  const handleTrimStartPointerDown = useCallback(
+    (e: React.PointerEvent) => {
       e.stopPropagation();
       setIsDraggingTrimStart(true);
     },
     []
   );
 
-  const handleTrimEndMouseDown = useCallback(
-    (e: React.MouseEvent) => {
+  const handleTrimEndPointerDown = useCallback(
+    (e: React.PointerEvent) => {
       e.stopPropagation();
       setIsDraggingTrimEnd(true);
     },
     []
   );
 
-  const handlePlayheadMouseDown = useCallback(
-    (e: React.MouseEvent) => {
+  const handlePlayheadPointerDown = useCallback(
+    (e: React.PointerEvent) => {
       e.stopPropagation();
       setDraggingPlayhead(true);
     },
     []
   );
 
-  // Global mouse handlers for drag operations
+  // Global pointer handlers for drag operations
   React.useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
+    const handlePointerMove = (e: PointerEvent) => {
       if (isDraggingTrimStart && onTrimChange) {
         const time = getPositionFromEvent(e.clientX);
         const clampedStart = Math.max(0, Math.min(time, effectiveTrimEnd - 0.1));
@@ -101,20 +101,20 @@ export function Timeline({
       }
     };
 
-    const handleMouseUp = () => {
+    const handlePointerUp = () => {
       setIsDraggingTrimStart(false);
       setIsDraggingTrimEnd(false);
       setDraggingPlayhead(false);
     };
 
     if (isDraggingTrimStart || isDraggingTrimEnd || draggingPlayhead) {
-      window.addEventListener('mousemove', handleMouseMove);
-      window.addEventListener('mouseup', handleMouseUp);
+      window.addEventListener('pointermove', handlePointerMove);
+      window.addEventListener('pointerup', handlePointerUp);
     }
 
     return () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
     };
   }, [
     isDraggingTrimStart,
@@ -172,9 +172,9 @@ export function Timeline({
 
         {/* Trim start handle */}
         <div
-          className="absolute top-0 z-10 h-full w-1 cursor-ew-resize bg-primary opacity-80 hover:opacity-100"
+          className="absolute top-0 z-10 h-full w-1 cursor-ew-resize touch-none bg-primary opacity-80 hover:opacity-100"
           style={{ left: `${trimStartPercent}%` }}
-          onMouseDown={handleTrimStartMouseDown}
+          onPointerDown={handleTrimStartPointerDown}
           onKeyDown={(e) => {
             if (!onTrimChange) return;
             if (e.key === 'ArrowLeft') {
@@ -199,9 +199,9 @@ export function Timeline({
 
         {/* Trim end handle */}
         <div
-          className="absolute top-0 z-10 h-full w-1 cursor-ew-resize bg-primary opacity-80 hover:opacity-100"
+          className="absolute top-0 z-10 h-full w-1 cursor-ew-resize touch-none bg-primary opacity-80 hover:opacity-100"
           style={{ left: `${trimEndPercent}%` }}
-          onMouseDown={handleTrimEndMouseDown}
+          onPointerDown={handleTrimEndPointerDown}
           onKeyDown={(e) => {
             if (!onTrimChange) return;
             if (e.key === 'ArrowLeft') {
@@ -226,9 +226,9 @@ export function Timeline({
 
         {/* Playhead */}
         <div
-          className="absolute top-0 z-20 h-full w-0.5 cursor-grab bg-foreground"
+          className="absolute top-0 z-20 h-full w-0.5 cursor-grab touch-none bg-foreground"
           style={{ left: `${playheadPercent}%` }}
-          onMouseDown={handlePlayheadMouseDown}
+          onPointerDown={handlePlayheadPointerDown}
           onKeyDown={(e) => {
             if (e.key === 'ArrowLeft') {
               e.preventDefault();
@@ -264,7 +264,7 @@ export function Timeline({
           onLog?.('info', `⏪ Slider seek to ${v.toFixed(1)}s`);
           onSeek(v);
         }}
-        className="w-full"
+        className="my-1.5 w-full"
       />
     </div>
   );

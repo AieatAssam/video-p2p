@@ -1,24 +1,16 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { cn } from '@/lib/utils';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { downloadBlob, formatBytes } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
-import { DropZone } from '@/components/DropZone';
 import { Toolbar } from '@/components/Toolbar';
 import { Timeline } from '@/components/Timeline';
 import { Preview } from '@/components/Preview';
 import { EffectsPanel } from '@/components/EffectsPanel';
-import { ShareDialog } from '@/components/ShareDialog';
-import type { EffectInput } from '@/lib/effects';
+import { ShareDialog, type ShareSource } from '@/components/ShareDialog';
+import { defaultEffectParams, type EffectInput } from '@/lib/effects';
 import { Loader2, AlertCircle } from 'lucide-react';
 import { LogViewer } from '@/components/LogViewer';
-import type { VideoInfo, Effect, EffectType, MediaFile, LogEntry } from '@/types';
-import {
-  runAccelerationProbe,
-  probeFileAcceleration,
-  selectPipeline,
-  type AccelerationProbe,
-  type PipelineDecision,
-} from '@/lib/pipeline';
-import { exportWithMediaRecorder } from '@/lib/webcodecs-pipeline';
+import type { VideoInfo, Effect, EffectType, LogEntry } from '@/types';
+import { runAccelerationProbe } from '@/lib/pipeline';
 
 let effectIdCounter = 0;
 function genEffectId(): string {
@@ -35,9 +27,7 @@ function toPipelineType(uiType: EffectType): string {
   return EFFECT_TYPE_MAP[uiType] ?? uiType;
 }
 
-type FileCodecProbe = { codec: string; hw: boolean }[];
-
-export function Editor({ initialFile }: { initialFile?: File | null }) {
+export function Editor({ initialFile }: { initialFile: File | null }) {
   const [file, setFile] = useState<File | null>(null);
   const [videoInfo, setVideoInfo] = useState<VideoInfo | null>(null);
   const [effects, setEffects] = useState<Effect[]>([]);
@@ -53,8 +43,6 @@ export function Editor({ initialFile }: { initialFile?: File | null }) {
   const [trimEnd, setTrimEnd] = useState(0);
   const [processingProgress, setProcessingProgress] = useState(0);
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [fileCodecProbe, setFileCodecProbe] = useState<FileCodecProbe>([]);
-  const [editorReady, setEditorReady] = useState(false);
 
   const addLog = useCallback((level: LogEntry['level'], message: string) => {
     setLogs((prev) => [...prev, { timestamp: Date.now(), level, message }]);
@@ -62,9 +50,9 @@ export function Editor({ initialFile }: { initialFile?: File | null }) {
 
   const clearLogs = useCallback(() => setLogs([]), []);
 
-  const fileDataRef = useRef<File | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const lastRenderRef = useRef<{ key: string; file: File } | null>(null);
   const probeStartedRef = useRef(false);
-  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const thumbnailsGeneratedRef = useRef(false);
 
   // Track thumbnails in a ref so the unmount cleanup always has the latest URLs,
@@ -74,32 +62,20 @@ export function Editor({ initialFile }: { initialFile?: File | null }) {
     thumbnailsRef.current = thumbnails;
   }, [thumbnails]);
 
-  // Cleanup only on true unmount — revoke preview and all thumbnail blob URLs
-  useEffect(() => {
-    const preview = previewUrl;
-    return () => {
-      if (preview) URL.revokeObjectURL(preview);
-      thumbnailsRef.current.forEach((t) => URL.revokeObjectURL(t));
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  useEffect(() => () => thumbnailsRef.current.forEach((t) => URL.revokeObjectURL(t)), []);
 
-  /** Initialize the editor (probe GPU, mark ready). */
+  useEffect(() => {
+    if (previewUrl) return () => URL.revokeObjectURL(previewUrl);
+  }, [previewUrl]);
+
+  /** Log what this machine supports, for the debug panel. */
   useEffect(() => {
     if (!probeStartedRef.current) {
       probeStartedRef.current = true;
 
       const cores = navigator.hardwareConcurrency ?? 'unknown';
-      const isolated = typeof crossOriginIsolated !== 'undefined' ? crossOriginIsolated : false;
-      addLog('debug', `🔧 System: ${cores} logical cores, crossOriginIsolated=${isolated}`);
-
-      runAccelerationProbe(addLog)
-        .then((probe) => {
-          (window as unknown as Record<string, unknown>).__accelProbe = probe;
-        })
-        .catch(() => {});
-
-      setEditorReady(true);
+      addLog('debug', `🔧 System: ${cores} logical cores`);
+      runAccelerationProbe(addLog).catch(() => {});
     }
   }, [addLog]);
 
@@ -143,14 +119,11 @@ export function Editor({ initialFile }: { initialFile?: File | null }) {
     setFile(selectedFile);
     setLoadError(null);
     thumbnailsGeneratedRef.current = false;
-    previewVideoRef.current = null;
     setThumbnails([]);
 
     try {
       setIsProcessing(true);
       setProcessingStatus('Analyzing video...');
-
-      fileDataRef.current = selectedFile;
 
       const url = URL.createObjectURL(selectedFile);
       setPreviewUrl(url);
@@ -174,14 +147,22 @@ export function Editor({ initialFile }: { initialFile?: File | null }) {
         tempVideo.src = url;
       });
 
+      const probe = await import('@/lib/webcodecs-pipeline')
+        .then(({ probeFile }) => probeFile(selectedFile))
+        .catch((err) => {
+          addLog('warn', `Could not read track details: ${err instanceof Error ? err.message : err}`);
+          return { hasAudio: false, fps: 30, codec: 'unknown', duration: 0 };
+        });
+
       const info: VideoInfo = {
         width: tempVideo.videoWidth,
         height: tempVideo.videoHeight,
-        duration: tempVideo.duration,
-        fps: 30,
+        // Browser-recorded WebM files report an infinite duration
+        duration: Number.isFinite(tempVideo.duration) ? tempVideo.duration : probe.duration,
+        fps: probe.fps,
         fileSize: selectedFile.size,
-        hasAudio: tempVideo.mozHasAudio ?? true,
-        codec: 'unknown',
+        hasAudio: probe.hasAudio,
+        codec: probe.codec,
         name: selectedFile.name,
       };
 
@@ -189,13 +170,7 @@ export function Editor({ initialFile }: { initialFile?: File | null }) {
       setDuration(info.duration);
       setTrimEnd(info.duration);
 
-      const probe = (window as unknown as Record<string, unknown>).__accelProbe as AccelerationProbe | undefined;
-      if (probe) {
-        const codecs = probeFileAcceleration(tempVideo, probe);
-        setFileCodecProbe(codecs);
-      }
-
-      addLog('info', `  Resolution: ${info.width}x${info.height}, ${info.duration.toFixed(1)}s`);
+      addLog('info', `  Resolution: ${info.width}x${info.height}, ${info.duration.toFixed(1)}s, ${info.codec}, ${info.fps.toFixed(2)} fps, ${info.hasAudio ? 'with' : 'no'} sound`);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error';
       addLog('error', `Failed to load video: ${message}`);
@@ -207,10 +182,11 @@ export function Editor({ initialFile }: { initialFile?: File | null }) {
   }, [addLog]);
 
   const handleAddEffect = useCallback((type: EffectType) => {
+    if (!videoInfo) return;
     const id = genEffectId();
-    setEffects((prev) => [...prev, { id, type, params: {}, enabled: true }]);
+    setEffects((prev) => [...prev, { id, type, params: defaultEffectParams(type, videoInfo), enabled: true }]);
     addLog('info', `✨ Added effect: ${type}`);
-  }, [addLog]);
+  }, [addLog, videoInfo]);
 
   const handleRemoveEffect = useCallback((id: string) => {
     setEffects((prev) => prev.filter((e) => e.id !== id));
@@ -231,174 +207,117 @@ export function Editor({ initialFile }: { initialFile?: File | null }) {
     );
   }, []);
 
-  // Export handler — uses browser-native WebCodecs pipeline (MP4 only)
-  const handleExport = useCallback(
-    async (format: 'mp4') => {
-      if (!file || !videoInfo) return;
+  const clip = videoInfo ? { width: videoInfo.width, height: videoInfo.height } : null;
 
-      let savedPreviewUrl: string | undefined;
+  const effectInputs = useMemo<EffectInput[]>(
+    () =>
+      effects
+        .filter((e) => e.enabled)
+        .map((e) => ({ type: toPipelineType(e.type) as EffectInput['type'], params: e.params })),
+    [effects]
+  );
+  const hasEdits = effectInputs.length > 0 || trimStart > 0 || trimEnd < duration;
 
-      try {
-        setIsProcessing(true);
-        setProcessingProgress(0);
-        const statusMsg = `Exporting as ${format.toUpperCase()}...`;
-        setProcessingStatus(statusMsg);
-        savedPreviewUrl = previewUrl;
+  /** Renders the current edits, reusing the last render when nothing changed. */
+  const renderEdit = useCallback(
+    async (onProgress: (percent: number) => void, signal: AbortSignal): Promise<File> => {
+      if (!file) throw new Error('No video loaded.');
+      const key = JSON.stringify([effectInputs, trimStart, trimEnd]);
+      if (lastRenderRef.current?.key === key) return lastRenderRef.current.file;
 
-        const activeEffects = effects.filter((e) => e.enabled);
-        const effectInputs: EffectInput[] = activeEffects.map((e) => ({
-          type: toPipelineType(e.type) as EffectInput['type'],
-          params: e.params,
-        }));
-
-        if (trimStart > 0 || trimEnd < duration) {
-          effectInputs.unshift({
-            type: 'trim',
-            params: { start: trimStart, end: trimEnd },
-          });
-        }
-
-        const decision = selectPipeline(
-          effectInputs,
-          format,
-          videoInfo?.hasAudio ?? false,
-          null,
-          fileCodecProbe
-        );
-        addLog('info', `🚀 Pipeline: ${decision.pipeline} — ${decision.reason}`);
-        if (decision.audioHandling === 'dropped' && videoInfo?.hasAudio) {
-          addLog('warn', '🔇 Audio will be dropped — WebCodecs pipeline captures canvas only');
-        }
-
-        if (!previewUrl) {
-          addLog('error', 'No preview URL — cannot export');
-          return;
-        }
-
-        addLog('info', 'Starting WebCodecs export (Canvas2D + MediaRecorder)...');
-
-        let exportVideoUrl = previewUrl;
-        if (fileDataRef.current) {
-          try {
-            const fileData = await fileDataRef.current.arrayBuffer();
-            const exportBlob = new Blob([fileData], { type: fileDataRef.current.type });
-            exportVideoUrl = URL.createObjectURL(exportBlob);
-          } catch {
-            addLog('warn', 'Could not create dedicated export URL — using preview URL');
-          }
-        }
-
-        const blob = await exportWithMediaRecorder({
-          videoUrl: exportVideoUrl,
-          effects: effectInputs,
-          trimStart,
-          trimEnd,
-          addLog,
-          onProgress: (e) => {
-            setProcessingProgress(e.percent);
-            setProcessingStatus(`${statusMsg} (${e.percent.toFixed(0)}%)`);
-          },
-        });
-
-        if (exportVideoUrl !== previewUrl) {
-          URL.revokeObjectURL(exportVideoUrl);
-        }
-
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `export.mp4`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-        setProcessingStatus('Export complete!');
-        setTimeout(() => {
-          setProcessingStatus('');
-          setIsProcessing(false);
-        }, 2000);
-      } catch (err) {
-        const message =
-          err instanceof Error ? err.message :
-          typeof err === 'string' ? err :
-          err && typeof err === 'object' && 'message' in err ? String((err as { message: unknown }).message) :
-          'Export failed';
-        addLog('error', `Export failed: ${message}`);
-        setLoadError(message);
-        setIsProcessing(false);
-        setProcessingStatus('');
-      } finally {
-        if (savedPreviewUrl && !previewUrl) {
-          setPreviewUrl(savedPreviewUrl);
-          addLog('info', 'Restored preview after export');
-        }
-      }
+      addLog('info', '🚀 Rendering edited video...');
+      let shown = -1;
+      const { exportVideo } = await import('@/lib/webcodecs-pipeline');
+      const blob = await exportVideo({
+        file,
+        effects: effectInputs,
+        trimStart,
+        trimEnd,
+        addLog,
+        signal,
+        onProgress: (percent) => {
+          if (Math.floor(percent) === shown) return; // one update per percent is plenty
+          shown = Math.floor(percent);
+          onProgress(shown);
+        },
+      });
+      const name = `${file.name.replace(/\.[^.]+$/, '')}-edited.mp4`;
+      const rendered = new File([blob], name, { type: 'video/mp4' });
+      lastRenderRef.current = { key, file: rendered };
+      return rendered;
     },
-    [file, videoInfo, effects, trimStart, trimEnd, duration, addLog, previewUrl]
+    [file, effectInputs, trimStart, trimEnd, addLog]
   );
 
-  const handleShareClick = useCallback(() => {
-    setShareDialogOpen(true);
-  }, []);
-
-  const mediaFile: MediaFile | null = file
-    ? {
-        name: file.name,
-        type: file.type,
-        size: file.size,
-        data: new ArrayBuffer(0),
+  const handleExport = useCallback(async () => {
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    setLoadError(null);
+    setIsProcessing(true);
+    setProcessingProgress(0);
+    setProcessingStatus('Exporting as MP4...');
+    try {
+      const rendered = await renderEdit(setProcessingProgress, controller.signal);
+      controller.signal.throwIfAborted();
+      downloadBlob(rendered, rendered.name);
+      addLog('info', `✅ Exported ${rendered.name}`);
+    } catch (err) {
+      if (controller.signal.aborted) {
+        addLog('info', 'Export cancelled');
+      } else {
+        const message = err instanceof Error ? err.message : 'Export failed';
+        addLog('error', `Export failed: ${message}`);
+        setLoadError(message);
       }
-    : null;
+    } finally {
+      setIsProcessing(false);
+      setProcessingStatus('');
+    }
+  }, [renderEdit, addLog]);
+
+  // Leaving the editor stops a running export
+  useEffect(() => () => exportAbortRef.current?.abort(), []);
+
+  const shareSource = useMemo<ShareSource | null>(() => {
+    if (!file || !videoInfo) return null;
+    return hasEdits
+      ? { label: `${file.name}, with your edits`, prepare: renderEdit }
+      : { label: `${file.name} (${formatBytes(file.size)})`, prepare: async () => file };
+  }, [file, videoInfo, hasEdits, renderEdit]);
 
   return (
-    <div className="flex h-screen flex-col bg-background text-foreground">
-      {/* Header */}
-      <header className="flex items-center justify-between border-b px-4 py-2">
-        <h1 className="text-lg font-bold">Video P2P Editor</h1>
-        {!editorReady && (
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            Starting editor...
-          </div>
-        )}
-        {loadError && (
-          <div className="flex items-center gap-2 text-sm text-destructive">
-            <AlertCircle className="h-4 w-4 shrink-0" />
-            <span className="max-w-[300px] truncate">{loadError}</span>
-          </div>
-        )}
-      </header>
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground">
+      {loadError && (
+        <div role="alert" className="flex items-center gap-2 border-b px-4 py-2 text-sm text-destructive">
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span>{loadError}</span>
+        </div>
+      )}
 
       {/* Toolbar */}
       <Toolbar
         videoInfo={videoInfo}
         onExport={handleExport}
-        onShareClick={handleShareClick}
+        onShareClick={() => setShareDialogOpen(true)}
         isProcessing={isProcessing}
         className="mx-4 mt-2"
       />
 
       {/* Main content */}
-      <div className="flex flex-1 flex-col md:flex-row gap-4 overflow-hidden p-4">
+      <div className="flex flex-1 flex-col md:flex-row gap-4 overflow-hidden p-4 min-h-0">
         {/* Left panel: Preview + Timeline */}
-        <div className="flex flex-1 flex-col gap-4 overflow-hidden min-h-0">
+        <div className="flex flex-1 flex-col gap-4 overflow-hidden min-h-0 min-w-0">
           <Preview
             src={previewUrl}
             currentTime={currentTime}
             onTimeUpdate={setCurrentTime}
             onDurationChange={setDuration}
             onLog={addLog}
-            recoveryFile={fileDataRef.current ?? undefined}
-            onVideoRef={(v) => {
-              previewVideoRef.current = v;
-              if (v) kickOffThumbnails(v);
-            }}
-            liveEffects={effects
-              .filter((e) => e.enabled)
-              .map((e) => ({
-                type: toPipelineType(e.type) as EffectInput['type'],
-                params: e.params,
-              }))}
+            recoveryFile={file ?? undefined}
+            onVideoRef={kickOffThumbnails}
+            liveEffects={effectInputs}
+            hasAudio={videoInfo?.hasAudio}
+            clipDuration={duration}
             className="flex-1 min-h-[200px]"
           />
 
@@ -421,23 +340,24 @@ export function Editor({ initialFile }: { initialFile?: File | null }) {
 
         {/* Right panel */}
         <div className="w-full md:w-80 shrink-0 overflow-y-auto max-h-[50vh] md:max-h-none">
-          {file ? (
+          {clip ? (
             <EffectsPanel
               effects={effects}
+              clip={clip}
               onAddEffect={handleAddEffect}
               onRemoveEffect={handleRemoveEffect}
               onUpdateEffect={handleUpdateEffect}
               onToggleEffect={handleToggleEffect}
             />
-          ) : initialFile ? (
-            <div className="flex h-full items-center justify-center p-8">
-              <div className="flex flex-col items-center gap-2 text-sm text-muted-foreground">
-                <Loader2 className="h-6 w-6 animate-spin" />
-                <span>Preparing editor...</span>
-              </div>
-            </div>
           ) : (
-            <DropZone onFileSelected={handleFileSelected} className="h-full" />
+            !loadError && (
+              <div className="flex h-full items-center justify-center p-8">
+                <div className="flex flex-col items-center gap-2 text-sm text-muted-foreground">
+                  <Loader2 className="h-6 w-6 animate-spin" />
+                  <span>Preparing editor...</span>
+                </div>
+              </div>
+            )
           )}
         </div>
       </div>
@@ -448,27 +368,26 @@ export function Editor({ initialFile }: { initialFile?: File | null }) {
           <div className="flex items-center gap-3">
             <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />
             <span className="text-xs font-medium text-foreground/80">{processingStatus}</span>
-            <span className="text-[10px] text-muted-foreground/60 shrink-0">
-              {processingProgress > 0 ? `${processingProgress}%` : 'starting...'}
-            </span>
-            <div className="h-1.5 flex-1 min-w-[60px] max-w-[200px] rounded-full bg-muted overflow-hidden">
-              <div
-                className="h-full rounded-full bg-primary transition-all duration-300"
-                style={{
-                  width: `${processingProgress > 0 ? Math.min(processingProgress, 100) : 3}%`,
-                }}
-              />
-            </div>
+            {exportAbortRef.current && (
+              <>
+                <span className="text-xs tabular-nums text-muted-foreground shrink-0">{processingProgress}%</span>
+                <div className="h-1.5 flex-1 min-w-[60px] max-w-[200px] rounded-full bg-muted overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-primary transition-all duration-300"
+                    style={{ width: `${Math.max(3, processingProgress)}%` }}
+                  />
+                </div>
+                <Button size="sm" variant="outline" onClick={() => exportAbortRef.current?.abort()}>
+                  Cancel
+                </Button>
+              </>
+            )}
           </div>
         </div>
       )}
 
       {/* Share dialog */}
-      <ShareDialog
-        open={shareDialogOpen}
-        onOpenChange={setShareDialogOpen}
-        file={mediaFile}
-      />
+      <ShareDialog open={shareDialogOpen} onOpenChange={setShareDialogOpen} source={shareSource} />
 
       {/* Debug log panel */}
       <LogViewer logs={logs} onClear={clearLogs} />
@@ -505,32 +424,22 @@ async function generateThumbnailsFromVideo(
   if (!ctx) return urls;
 
   for (let i = 0; i < THUMB_COUNT; i++) {
-    const seekTime = (i / (THUMB_COUNT - 1)) * (duration - 0.1);
+    // Not exactly 0: without a real seek the first frame can still be blank
+    const seekTime = Math.max(0.01, (i / (THUMB_COUNT - 1)) * (duration - 0.1));
 
     try {
-      if (i === 0) {
-        // Frame 0: video is already at position 0, just wait for a decoded frame
-        await new Promise<void>((resolve) => {
-          const check = () => {
-            if (video.readyState >= 2) resolve();
-            else requestAnimationFrame(check);
-          };
-          check();
-        });
-      } else {
-        // Seek and wait for seeked event — NEVER short-circuit on Math.abs(),
-        // that skips frame decoding and leaves readyState at 1.
-        await new Promise<void>((resolve, reject) => {
-          const timeout = setTimeout(() => reject(new Error('seek timeout')), 5000);
-          const onSeeked = () => {
-            clearTimeout(timeout);
-            video.removeEventListener('seeked', onSeeked);
-            requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-          };
-          video.addEventListener('seeked', onSeeked, { once: true });
-          video.currentTime = seekTime;
-        });
-      }
+      // Seek and wait for seeked event — NEVER short-circuit on Math.abs(),
+      // that skips frame decoding and leaves readyState at 1.
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('seek timeout')), 5000);
+        const onSeeked = () => {
+          clearTimeout(timeout);
+          video.removeEventListener('seeked', onSeeked);
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        };
+        video.addEventListener('seeked', onSeeked, { once: true });
+        video.currentTime = seekTime;
+      });
     } catch {
       continue;
     }

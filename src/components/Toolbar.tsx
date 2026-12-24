@@ -1,5 +1,4 @@
-import React, { useCallback, useState } from 'react';
-import { cn } from '@/lib/utils';
+import { cn, formatBytes } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Download, Share2, Loader2, Video, Music } from 'lucide-react';
@@ -7,7 +6,7 @@ import type { VideoInfo } from '@/types';
 
 interface ToolbarProps {
   videoInfo: VideoInfo | null;
-  onExport: (format: 'mp4') => void;
+  onExport: () => void;
   onShareClick: () => void;
   isProcessing: boolean;
   className?: string;
@@ -20,12 +19,6 @@ export function Toolbar({
   isProcessing,
   className,
 }: ToolbarProps) {
-
-  const formatFileSize = (bytes: number): string => {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  };
 
   const formatDuration = (seconds: number): string => {
     const m = Math.floor(seconds / 60);
@@ -52,7 +45,7 @@ export function Toolbar({
               {formatDuration(videoInfo.duration)}
             </Badge>
             <Badge variant="outline" className="text-xs">
-              {formatFileSize(videoInfo.fileSize)}
+              {formatBytes(videoInfo.fileSize)}
             </Badge>
             {videoInfo.hasAudio && (
               <Badge variant="outline" className="gap-1 text-xs">
@@ -77,12 +70,12 @@ export function Toolbar({
           </div>
         )}
 
-        {/* Export — MP4 only (WebCodecs pipeline outputs H.264 MP4) */}
+        {/* Export — MP4 only */}
         <div className="flex items-center gap-1">
           <Button
             variant="default"
             size="sm"
-            onClick={() => onExport('mp4')}
+            onClick={() => onExport()}
             disabled={!videoInfo || isProcessing}
             className="gap-1"
             aria-label="Export as MP4"
@@ -97,7 +90,7 @@ export function Toolbar({
           variant="secondary"
           size="sm"
           onClick={onShareClick}
-          disabled={!videoInfo}
+          disabled={!videoInfo || isProcessing}
           className="gap-1"
           aria-label="Share video via peer-to-peer"
         >
