@@ -151,13 +151,14 @@ export function Editor({ initialFile }: { initialFile: File | null }) {
         .then(({ probeFile }) => probeFile(selectedFile))
         .catch((err) => {
           addLog('warn', `Could not read track details: ${err instanceof Error ? err.message : err}`);
-          return { hasAudio: false, fps: 30, codec: 'unknown' };
+          return { hasAudio: false, fps: 30, codec: 'unknown', duration: 0 };
         });
 
       const info: VideoInfo = {
         width: tempVideo.videoWidth,
         height: tempVideo.videoHeight,
-        duration: tempVideo.duration,
+        // Browser-recorded WebM files report an infinite duration
+        duration: Number.isFinite(tempVideo.duration) ? tempVideo.duration : probe.duration,
         fps: probe.fps,
         fileSize: selectedFile.size,
         hasAudio: probe.hasAudio,
@@ -316,6 +317,7 @@ export function Editor({ initialFile }: { initialFile: File | null }) {
             onVideoRef={kickOffThumbnails}
             liveEffects={effectInputs}
             hasAudio={videoInfo?.hasAudio}
+            clipDuration={duration}
             className="flex-1 min-h-[200px]"
           />
 

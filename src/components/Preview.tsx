@@ -20,6 +20,8 @@ interface PreviewProps {
   /** Original File for blob URL recovery on MEDIA_ERR_NETWORK */
   recoveryFile?: File;
   hasAudio?: boolean;
+  /** Used when the player itself cannot tell */
+  clipDuration?: number;
 }
 
 export function Preview({
@@ -33,6 +35,7 @@ export function Preview({
   onVideoRef,
   recoveryFile,
   hasAudio,
+  clipDuration = 0,
 }: PreviewProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -73,10 +76,20 @@ export function Preview({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    let lastTime = -1;
+    let settleFrames = 0;
     const render = () => {
       rafRef.current = requestAnimationFrame(render);
 
-      if (video.readyState < 2) return;
+      if (video.readyState < 2 || video.seeking) return;
+
+      // While paused, draw a few times after a change (a seeked frame can
+      // appear slightly late) and then rest: some effects are slow at 1080p.
+      if (video.currentTime !== lastTime) {
+        lastTime = video.currentTime;
+        settleFrames = 5;
+      }
+      if (settleFrames-- <= 0) return;
 
       const sourceSize = { width: video.videoWidth, height: video.videoHeight };
       const outputSize = getOutputSize(liveEffects!, sourceSize);
@@ -304,7 +317,7 @@ export function Preview({
             </Button>
           )}
           <span className="text-xs text-white/80">
-            {formatTime(localCurrentTime)} / {formatTime(duration)}
+            {formatTime(localCurrentTime)} / {formatTime(duration || clipDuration)}
           </span>
           {hasLiveEffects && (
             <span className="text-[10px] text-yellow-400/80 ml-1">⚡ effects live</span>

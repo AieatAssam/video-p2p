@@ -125,9 +125,12 @@ function EffectControl({
       case 'resize': {
         const keepAspect = (effect.params.keepAspect as boolean) ?? true;
         const w = (effect.params.width as number) ?? clip.width;
-        const h = keepAspect
-          ? Math.round((w * beforeResize.height) / beforeResize.width)
-          : ((effect.params.height as number) ?? clip.height);
+        // Keep the height as typed while it matches the width; converting it
+        // there and back would change digits on tall videos.
+        const typed = effect.params.height as number;
+        const matches = Math.round((typed * beforeResize.width) / beforeResize.height) === w;
+        const h =
+          !keepAspect || matches ? typed : Math.round((w * beforeResize.height) / beforeResize.width);
         const setHeight = (height: number) =>
           onUpdate(
             keepAspect

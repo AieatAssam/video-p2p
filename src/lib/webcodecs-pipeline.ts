@@ -47,7 +47,7 @@ export interface ExportOptions {
 }
 
 /** Reads what the <video> element cannot tell us about a file. */
-export async function probeFile(file: Blob): Promise<{ hasAudio: boolean; fps: number; codec: string }> {
+export async function probeFile(file: Blob): Promise<{ hasAudio: boolean; fps: number; codec: string; duration: number }> {
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   try {
     const video = await input.getPrimaryVideoTrack();
@@ -56,6 +56,7 @@ export async function probeFile(file: Blob): Promise<{ hasAudio: boolean; fps: n
       hasAudio: audio !== null,
       fps: video ? await getFrameRate(video) : 0,
       codec: (await video?.getCodec()) ?? 'unknown',
+      duration: await input.computeDuration(),
     };
   } finally {
     input.dispose();
