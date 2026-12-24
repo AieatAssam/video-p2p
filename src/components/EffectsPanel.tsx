@@ -1,4 +1,3 @@
-import React, { useCallback } from 'react';
 import { cn } from '@/lib/utils';
 import {
   Accordion,
@@ -19,10 +18,13 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Plus, Trash2 } from 'lucide-react';
+import { SINGLE_INSTANCE_EFFECTS, getOutputSize, type Size } from '@/lib/effects';
 import type { Effect, EffectType } from '@/types';
 
 interface EffectsPanelProps {
   effects: Effect[];
+  /** Size of the source video */
+  clip: Size;
   onAddEffect: (type: EffectType) => void;
   onRemoveEffect: (id: string) => void;
   onUpdateEffect: (id: string, params: Record<string, unknown>) => void;
@@ -62,50 +64,27 @@ const EFFECT_CATEGORIES: Record<string, { label: string; types: { value: EffectT
 
 function EffectControl({
   effect,
+  clip,
+  beforeResize,
   onUpdate,
   onRemove,
   onToggle,
 }: {
   effect: Effect;
+  clip: Size;
+  /** Frame size going into the resize step, which sets its aspect ratio */
+  beforeResize: Size;
   onUpdate: (params: Record<string, unknown>) => void;
   onRemove: () => void;
   onToggle: () => void;
 }) {
   const renderControls = () => {
     switch (effect.type) {
-      case 'trim': {
-        const start = (effect.params.start as number) ?? 0;
-        const end = (effect.params.end as number) ?? 10;
-        return (
-          <div className="space-y-2">
-            <div>
-              <Label>Start: {start.toFixed(1)}s</Label>
-              <Slider
-                value={[start]}
-                min={0}
-                max={end - 0.1}
-                step={0.1}
-                onValueChange={([v]) => onUpdate({ ...effect.params, start: v })}
-              />
-            </div>
-            <div>
-              <Label>End: {end.toFixed(1)}s</Label>
-              <Slider
-                value={[end]}
-                min={start + 0.1}
-                max={100}
-                step={0.1}
-                onValueChange={([v]) => onUpdate({ ...effect.params, end: v })}
-              />
-            </div>
-          </div>
-        );
-      }
       case 'crop': {
         const x = (effect.params.x as number) ?? 0;
         const y = (effect.params.y as number) ?? 0;
-        const w = (effect.params.width as number) ?? 640;
-        const h = (effect.params.height as number) ?? 480;
+        const w = (effect.params.width as number) ?? clip.width;
+        const h = (effect.params.height as number) ?? clip.height;
         return (
           <div className="grid grid-cols-2 gap-2">
             <div>
@@ -144,9 +123,17 @@ function EffectControl({
         );
       }
       case 'resize': {
-        const w = (effect.params.width as number) ?? 640;
-        const h = (effect.params.height as number) ?? 480;
         const keepAspect = (effect.params.keepAspect as boolean) ?? true;
+        const w = (effect.params.width as number) ?? clip.width;
+        const h = keepAspect
+          ? Math.round((w * beforeResize.height) / beforeResize.width)
+          : ((effect.params.height as number) ?? clip.height);
+        const setHeight = (height: number) =>
+          onUpdate(
+            keepAspect
+              ? { height, width: Math.round((height * beforeResize.width) / beforeResize.height) }
+              : { height }
+          );
         return (
           <div className="space-y-2">
             <div>
@@ -162,11 +149,11 @@ function EffectControl({
               <Input
                 type="number"
                 value={h}
-                onChange={(e) => onUpdate({ ...effect.params, height: parseInt(e.target.value) || 0 })}
+                onChange={(e) => setHeight(parseInt(e.target.value) || 0)}
               />
             </div>
             <div className="flex items-center gap-2">
-              <Switch checked={keepAspect} onCheckedChange={(v) => onUpdate({ ...effect.params, keepAspect: v })} />
+              <Switch checked={keepAspect} onCheckedChange={(v) => onUpdate({ height: h, keepAspect: v })} />
               <Label>Keep Aspect Ratio</Label>
             </div>
           </div>
@@ -242,7 +229,6 @@ function EffectControl({
                 <SelectItem value="sepia">Sepia</SelectItem>
                 <SelectItem value="invert">Invert</SelectItem>
                 <SelectItem value="vintage">Vintage</SelectItem>
-                <SelectItem value="vignette">Vignette</SelectItem>
                 <SelectItem value="night-vision">Night Vision</SelectItem>
               </SelectContent>
             </Select>
@@ -282,11 +268,11 @@ function EffectControl({
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <Label>X: {x}</Label>
-                <Slider value={[x]} min={0} max={1920} step={1} onValueChange={([v]) => onUpdate({ ...effect.params, x: v })} />
+                <Slider value={[x]} min={0} max={clip.width} step={1} onValueChange={([v]) => onUpdate({ ...effect.params, x: v })} />
               </div>
               <div>
                 <Label>Y: {y}</Label>
-                <Slider value={[y]} min={0} max={1080} step={1} onValueChange={([v]) => onUpdate({ ...effect.params, y: v })} />
+                <Slider value={[y]} min={0} max={clip.height} step={1} onValueChange={([v]) => onUpdate({ ...effect.params, y: v })} />
               </div>
             </div>
             <div>
@@ -314,8 +300,8 @@ function EffectControl({
       }
       case 'chroma-key': {
         const color = (effect.params.color as string) ?? '#00ff00';
-        const similarity = (effect.params.similarity as number) ?? 0.1;
-        const blend = (effect.params.blend as number) ?? 0;
+        const similarity = (effect.params.similarity as number) ?? 0.4;
+        const blend = (effect.params.blend as number) ?? 0.1;
         return (
           <div className="space-y-2">
             <div>
@@ -396,7 +382,7 @@ function EffectControl({
             {effect.type.replace(/-/g, ' ')}
           </span>
         </div>
-        <Button variant="ghost" size="icon" onClick={onRemove}>
+        <Button variant="ghost" size="icon" onClick={onRemove} aria-label={`Remove ${effect.type.replace(/-/g, ' ')}`}>
           <Trash2 className="h-4 w-4" />
         </Button>
       </div>
@@ -407,12 +393,16 @@ function EffectControl({
 
 export function EffectsPanel({
   effects,
+  clip,
   onAddEffect,
   onRemoveEffect,
   onUpdateEffect,
   onToggleEffect,
   className,
 }: EffectsPanelProps) {
+  const crop = effects.find((e) => e.type === 'crop' && e.enabled);
+  const beforeResize = getOutputSize(crop ? [{ type: 'crop', params: crop.params }] : [], clip);
+
   return (
     <div className={cn('flex flex-col gap-4', className)}>
       {/* Add effect accordion */}
@@ -430,6 +420,7 @@ export function EffectsPanel({
                     variant="outline"
                     size="sm"
                     onClick={() => onAddEffect(t.value)}
+                    disabled={SINGLE_INSTANCE_EFFECTS.includes(t.value) && effects.some((e) => e.type === t.value)}
                     className="gap-1"
                   >
                     <Plus className="h-3 w-3" />
@@ -456,6 +447,8 @@ export function EffectsPanel({
           <EffectControl
             key={effect.id}
             effect={effect}
+            clip={clip}
+            beforeResize={beforeResize}
             onUpdate={(params) => onUpdateEffect(effect.id, params)}
             onRemove={() => onRemoveEffect(effect.id)}
             onToggle={() => onToggleEffect(effect.id)}

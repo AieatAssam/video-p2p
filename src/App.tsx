@@ -1,13 +1,14 @@
 import { useState } from 'react';
-import { Video, Share2 } from 'lucide-react';
+import { Download, Video, Share2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import Editor from '@/components/Editor';
 import DropZone from '@/components/DropZone';
-import type { MediaFile } from '@/types';
+import { ShareDialog } from '@/components/ShareDialog';
 
 function App() {
   const [videoFile, setVideoFile] = useState<File | null>(null);
   const [editorReady, setEditorReady] = useState(false);
+  const [receiveOpen, setReceiveOpen] = useState(false);
 
   const handleFileSelect = (file: File) => {
     setVideoFile(file);
@@ -45,15 +46,19 @@ function App() {
               </h2>
               <p className="text-muted-foreground text-sm leading-relaxed">
                 No uploads. No servers. Everything runs locally in your browser.
-                Trim, filter, chroma key, GIF export, speed, reverse, stabilize, split-screen,
-                and share videos peer-to-peer with zero backend.
+                Trim, crop, filter, add text, change speed or reverse, then export
+                or send the result straight to another browser.
               </p>
             </div>
             <DropZone onFileSelected={handleFileSelect} />
+            <Button variant="outline" onClick={() => setReceiveOpen(true)}>
+              <Download className="mr-2 h-4 w-4" />
+              Receive a video
+            </Button>
             <div className="grid grid-cols-2 gap-3 text-xs text-muted-foreground">
               <div className="rounded-lg border border-border p-3 text-left space-y-1">
-                <span className="text-foreground font-medium block">🎬 20+ Effects</span>
-                <span>Trim, crop, blur, chroma key, text overlay, GIF, stabilize & more</span>
+                <span className="text-foreground font-medium block">🎬 12 Effects</span>
+                <span>Crop, blur, chroma key, text overlay, glitch, color grade & more</span>
               </div>
               <div className="rounded-lg border border-border p-3 text-left space-y-1">
                 <span className="text-foreground font-medium block">🔗 P2P Share</span>
@@ -66,12 +71,13 @@ function App() {
         <footer className="border-t border-border px-4 py-2 text-xs text-muted-foreground text-center">
           Powered by WebCodecs + WebRTC — 100% client-side on GitHub Pages
         </footer>
+        <ShareDialog open={receiveOpen} onOpenChange={setReceiveOpen} />
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-background text-foreground flex flex-col">
+    <div className="h-dvh bg-background text-foreground flex flex-col">
       <header className="border-b border-border px-4 py-2 flex items-center justify-between">
         <div className="flex items-center gap-2">
           <Video className="w-4 h-4 text-primary" />
@@ -81,7 +87,7 @@ function App() {
           New Video
         </Button>
       </header>
-      <main className="flex-1 flex overflow-hidden">
+      <main className="flex-1 flex min-h-0 overflow-hidden">
         <Editor initialFile={videoFile} />
       </main>
     </div>

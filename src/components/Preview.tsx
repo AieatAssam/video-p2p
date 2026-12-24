@@ -1,9 +1,9 @@
 import React, { useCallback, useRef, useState, useEffect } from 'react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
-import { Play, Pause, AlertTriangle } from 'lucide-react';
+import { Play, Pause, AlertTriangle, Volume2, VolumeX } from 'lucide-react';
 import { applyEffectsToFrame } from '@/lib/effect-renderer';
-import type { EffectInput } from '@/lib/effects';
+import { getOutputSize, getSpeed, type EffectInput } from '@/lib/effects';
 import type { LogEntry } from '@/types';
 
 interface PreviewProps {
@@ -19,6 +19,7 @@ interface PreviewProps {
   onVideoRef?: (video: HTMLVideoElement) => void;
   /** Original File for blob URL recovery on MEDIA_ERR_NETWORK */
   recoveryFile?: File;
+  hasAudio?: boolean;
 }
 
 export function Preview({
@@ -31,6 +32,7 @@ export function Preview({
   liveEffects,
   onVideoRef,
   recoveryFile,
+  hasAudio,
 }: PreviewProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -41,8 +43,21 @@ export function Preview({
   const [isSeeking, setIsSeeking] = useState(false);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const recoveryCountRef = useRef(0);
+  const [muted, setMuted] = useState(false);
+  /** Last position this player reported, to tell it apart from a user seek */
+  const reportedTimeRef = useRef(0);
 
   const hasLiveEffects = liveEffects && liveEffects.length > 0;
+
+  // Speed plays live too. Exported sound shifts in pitch, so the preview does as well.
+  const speed = getSpeed(liveEffects ?? []);
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.preservesPitch = false;
+    video.defaultPlaybackRate = speed;
+    video.playbackRate = speed;
+  }, [speed, src]);
 
   // ── Canvas render loop (when effects are active) ──
   useEffect(() => {
@@ -63,18 +78,18 @@ export function Preview({
 
       if (video.readyState < 2) return;
 
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
+      const sourceSize = { width: video.videoWidth, height: video.videoHeight };
+      const outputSize = getOutputSize(liveEffects!, sourceSize);
+      if (canvas.width !== outputSize.width) canvas.width = outputSize.width;
+      if (canvas.height !== outputSize.height) canvas.height = outputSize.height;
 
       applyEffectsToFrame({
         source: video,
-        srcWidth: video.videoWidth,
-        srcHeight: video.videoHeight,
+        sourceSize,
         ctx,
-        outW: canvas.width,
-        outH: canvas.height,
+        outputSize,
         effects: liveEffects!,
-        live: true,
+        time: video.currentTime,
       });
     };
 
@@ -85,7 +100,7 @@ export function Preview({
   // Sync external currentTime to video element when scrubbing the timeline.
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || currentTime === undefined) return;
+    if (!video || currentTime === undefined || currentTime === reportedTimeRef.current) return;
     const diff = Math.abs(video.currentTime - currentTime);
     if (diff > 0.1) {
       onLog?.('debug', `🎯 Syncing video.currentTime: ${video.currentTime.toFixed(2)} → ${currentTime.toFixed(2)} (diff=${diff.toFixed(2)})`);
@@ -147,6 +162,7 @@ export function Preview({
     if (!videoRef.current || isSeeking) return;
     const time = videoRef.current.currentTime;
     setLocalCurrentTime(time);
+    reportedTimeRef.current = time;
     onTimeUpdate?.(time);
   }, [onTimeUpdate, isSeeking]);
 
@@ -253,7 +269,7 @@ export function Preview({
         onPause={() => setIsPlaying(false)}
         controls={false}
         playsInline
-        muted
+        muted={muted}
       />
 
       {/* Canvas overlay for live effects */}
@@ -276,6 +292,17 @@ export function Preview({
           >
             {isPlaying ? <Pause className="h-5 w-5" /> : <Play className="h-5 w-5" />}
           </Button>
+          {hasAudio && (
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => setMuted((m) => !m)}
+              className="text-white hover:bg-white/20"
+              aria-label={muted ? 'Unmute preview' : 'Mute preview'}
+            >
+              {muted ? <VolumeX className="h-5 w-5" /> : <Volume2 className="h-5 w-5" />}
+            </Button>
+          )}
           <span className="text-xs text-white/80">
             {formatTime(localCurrentTime)} / {formatTime(duration)}
           </span>

@@ -1,5 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { cn } from '@/lib/utils';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Dialog,
   DialogContent,
@@ -10,340 +9,303 @@ import {
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import { Badge } from '@/components/ui/badge';
-import { Label } from '@/components/ui/label';
-import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { WebRTCShare } from '@/lib/webrtc';
-import {
-  Link2,
-  Download,
-  Check,
-  Copy,
-  Loader2,
-  Wifi,
-  WifiOff,
-  FileVideo,
-} from 'lucide-react';
-import type { ConnectionState, TransferProgress, MediaFile } from '@/types';
+import { downloadBlob, formatBytes } from '@/lib/utils';
+import { AlertCircle, Check, Copy, Download, FileVideo, Link2, Loader2, Wifi } from 'lucide-react';
+import type { ConnectionState, TransferProgress } from '@/types';
+
+export interface ShareSource {
+  /** What will be sent, e.g. "clip.mp4 (12 MB)" */
+  label: string;
+  /** Returns the file to send, rendering edits first when there are any. */
+  prepare: (onProgress: (percent: number) => void, signal: AbortSignal) => Promise<File>;
+}
 
 interface ShareDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  file: MediaFile | null;
+  /** Leave out to offer receiving only. */
+  source?: ShareSource | null;
 }
+
+const IDLE_PROGRESS: TransferProgress = { bytes: 0, total: 0, speed: 0, eta: 0, state: 'idle' };
+
+const STATUS: Record<ConnectionState, string> = {
+  idle: 'Not connected',
+  'creating-offer': 'Creating code...',
+  'waiting-answer': 'Waiting for reply code',
+  connecting: 'Connecting...',
+  connected: 'Connected',
+  receiving: 'Transferring...',
+  complete: 'Complete!',
+  error: 'Error',
+};
 
 function useWebRTCShare() {
-  const shareRef = useRef<WebRTCShare>(new WebRTCShare());
+  const shareRef = useRef<WebRTCShare | null>(null);
   const [state, setState] = useState<ConnectionState>('idle');
-  const [progress, setProgress] = useState<TransferProgress>({
-    bytes: 0,
-    total: 0,
-    speed: 0,
-    eta: 0,
-    state: 'idle',
-  });
-  const [receivedFile, setReceivedFile] = useState<{ name: string; data: ArrayBuffer; type: string } | null>(null);
+  const [progress, setProgress] = useState<TransferProgress>(IDLE_PROGRESS);
 
-  const pollProgress = useCallback(() => {
-    const s = shareRef.current;
-    setState(s.getState());
-    setProgress(s.getTransferProgress());
-  }, []);
-
-  // Poll every 500ms during transfer
-  useEffect(() => {
-    if (state === 'receiving' || state === 'connecting' || state === 'connected') {
-      const interval = setInterval(pollProgress, 500);
-      return () => clearInterval(interval);
+  const getShare = useCallback(() => {
+    if (!shareRef.current) {
+      let lastUpdate = 0;
+      let lastState: ConnectionState = 'idle';
+      const share = new WebRTCShare(() => {
+        // Chunks arrive thousands of times a second; the screen needs ten
+        const now = Date.now();
+        if (share.getState() === lastState && now - lastUpdate < 100) return;
+        lastUpdate = now;
+        lastState = share.getState();
+        setState(lastState);
+        setProgress(share.getTransferProgress());
+      });
+      shareRef.current = share;
     }
-  }, [state, pollProgress]);
-
-  const createOffer = useCallback(async () => {
-    const sdp = await shareRef.current.createOffer();
-    setState('waiting-answer');
-    return sdp;
+    return shareRef.current;
   }, []);
 
-  const receiveOffer = useCallback(async (sdp: string) => {
-    const answer = await shareRef.current.receiveOffer(sdp);
-    setState('connecting');
-    return answer;
-  }, []);
+  useEffect(() => () => shareRef.current?.cleanup(), []);
 
-  const acceptAnswer = useCallback(async (sdp: string) => {
-    await shareRef.current.acceptAnswer(sdp);
-    setState('connecting');
-  }, []);
-
-  const sendFile = useCallback(async (file: MediaFile) => {
-    await shareRef.current.sendFile(file);
-    setState('complete');
-    setProgress({
-      bytes: file.size,
-      total: file.size,
-      speed: 0,
-      eta: 0,
-      state: 'complete',
-    });
-  }, []);
-
-  const cleanup = useCallback(() => {
-    shareRef.current.cleanup();
-    setState('idle');
-    setProgress({
-      bytes: 0,
-      total: 0,
-      speed: 0,
-      eta: 0,
-      state: 'idle',
-    });
-    setReceivedFile(null);
-  }, []);
-
-  // Check for completed file
-  useEffect(() => {
-    if (state === 'complete') {
-      // Try to read from progress 
-      // Note: in a real app we'd need to store the received chunks
-      // For now, the WebRTC class stores them internally
-    }
-  }, [state]);
-
-  return {
-    state,
-    progress,
-    receivedFile,
-    createOffer,
-    receiveOffer,
-    acceptAnswer,
-    sendFile,
-    cleanup,
-    shareRef,
-  };
+  return { state, progress, getShare };
 }
 
-export function ShareDialog({ open, onOpenChange, file }: ShareDialogProps) {
-  const {
-    state,
-    progress,
-    receivedFile,
-    createOffer,
-    receiveOffer,
-    acceptAnswer,
-    sendFile,
-    cleanup,
-  } = useWebRTCShare();
-
-  const [activeTab, setActiveTab] = useState<'share' | 'receive'>('share');
-  const [offerText, setOfferText] = useState('');
-  const [answerText, setAnswerText] = useState('');
-  const [pasteOffer, setPasteOffer] = useState('');
-  const [pasteAnswer, setPasteAnswer] = useState('');
+function CodeOutput({ label, code }: { label: string; code: string }) {
   const [copied, setCopied] = useState(false);
-  const [localReceivedFile, setLocalReceivedFile] = useState<{ name: string; data: ArrayBuffer; type: string } | null>(null);
-  const receivedChunksRef = useRef<ArrayBuffer[]>([]);
-  const receivedFileInfoRef = useRef<{ name: string; size: number; type: string } | null>(null);
-
-  // Reset on dialog open/close
-  useEffect(() => {
-    if (!open) {
-      cleanup();
-      setOfferText('');
-      setAnswerText('');
-      setPasteOffer('');
-      setPasteAnswer('');
-      setCopied(false);
-      setLocalReceivedFile(null);
-      receivedChunksRef.current = [];
-      receivedFileInfoRef.current = null;
-    }
-  }, [open, cleanup]);
-
-  // Monitor shared ref for received data
-  // In a real app we'd have callback-based approach - here we simulate via polling
-  useEffect(() => {
-    if (open && activeTab === 'receive' && state === 'complete') {
-      // We'd normally get the file from the WebRTC class
-      // For now this is a placeholder for the received file flow
-    }
-  }, [open, activeTab, state]);
-
-  const handleCreateShareLink = useCallback(async () => {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const copy = async () => {
     try {
-      const sdp = await createOffer();
-      setOfferText(sdp);
-    } catch (err) {
-      console.error('Failed to create offer:', err);
-    }
-  }, [createOffer]);
-
-  const handleCopyOffer = useCallback(() => {
-    navigator.clipboard.writeText(offerText).then(() => {
+      await navigator.clipboard.writeText(code);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
+    } catch {
+      ref.current?.select(); // clipboard blocked: leave it ready for Ctrl/Cmd+C
+    }
+  };
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-sm font-medium">{label}</span>
+        <Button size="sm" variant="outline" onClick={copy} className="gap-1">
+          {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+          {copied ? 'Copied' : 'Copy'}
+        </Button>
+      </div>
+      <textarea
+        ref={ref}
+        aria-label={label}
+        className="h-24 w-full rounded-md border bg-muted p-2 text-xs font-mono"
+        value={code}
+        readOnly
+        onFocus={(e) => e.target.select()}
+      />
+    </div>
+  );
+}
+
+function CodeInput({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <label className="block space-y-1">
+      <span className="text-sm font-medium">{label}</span>
+      <textarea
+        className="h-24 w-full rounded-md border bg-background p-2 text-xs font-mono"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="Paste the code here..."
+      />
+    </label>
+  );
+}
+
+function Spinner({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="flex items-center gap-2 py-2 text-sm">
+      <Loader2 className="h-4 w-4 animate-spin" />
+      <span>{children}</span>
+    </div>
+  );
+}
+
+function TransferStatus({ progress }: { progress: TransferProgress }) {
+  const percent = progress.total > 0 ? Math.round((progress.bytes / progress.total) * 100) : 0;
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between text-sm">
+        <span>Transfer progress</span>
+        <span>{percent}%</span>
+      </div>
+      <Progress value={percent} />
+      <div className="flex justify-between text-xs text-muted-foreground">
+        <span>
+          {formatBytes(progress.bytes)} / {formatBytes(progress.total)}
+        </span>
+        <span>
+          {formatBytes(progress.speed)}/s
+          {progress.eta > 0 && `, ${progress.eta}s left`}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+export function ShareDialog({ open, onOpenChange, source }: ShareDialogProps) {
+  const { state, progress, getShare } = useWebRTCShare();
+  const [activeTab, setActiveTab] = useState<'share' | 'receive'>(source ? 'share' : 'receive');
+  const [file, setFile] = useState<File | null>(null);
+  const [renderPercent, setRenderPercent] = useState<number | null>(null);
+  const [myCode, setMyCode] = useState('');
+  const [theirCode, setTheirCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const reset = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    getShare().cleanup();
+    setFile(null);
+    setRenderPercent(null);
+    setMyCode('');
+    setTheirCode('');
+    setBusy(false);
+    setError(null);
+  }, [getShare]);
+
+  useEffect(() => {
+    if (!open) reset();
+  }, [open, reset]);
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  /** Runs one step, showing any failure in the dialog. */
+  const run = useCallback(async (step: (signal: AbortSignal) => Promise<void>) => {
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setError(null);
+    setBusy(true);
+    try {
+      await step(controller.signal);
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!controller.signal.aborted) {
+        setBusy(false);
+        setRenderPercent(null);
+      }
+    }
+  }, []);
+
+  const createInvite = () =>
+    run(async (signal) => {
+      if (!source) return;
+      const prepared = await source.prepare(setRenderPercent, signal);
+      signal.throwIfAborted();
+      setFile(prepared);
+      setRenderPercent(null);
+      setMyCode(await getShare().createOffer());
     });
-  }, [offerText]);
 
-  const handleStartReceiving = useCallback(async () => {
-    if (!pasteOffer) return;
-    try {
-      const answer = await receiveOffer(pasteOffer);
-      setAnswerText(answer);
-    } catch (err) {
-      console.error('Failed to receive offer:', err);
-    }
-  }, [pasteOffer, receiveOffer]);
-
-  const handleCopyAnswer = useCallback(() => {
-    navigator.clipboard.writeText(answerText).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+  const connect = () =>
+    run(async () => {
+      await getShare().acceptAnswer(theirCode);
     });
-  }, [answerText]);
 
-  const handlePasteAnswer = useCallback(async () => {
-    if (!pasteAnswer) return;
-    try {
-      await acceptAnswer(pasteAnswer);
-    } catch (err) {
-      console.error('Failed to accept answer:', err);
-    }
-  }, [pasteAnswer, acceptAnswer]);
+  const receive = () =>
+    run(async () => {
+      setMyCode(await getShare().receiveOffer(theirCode));
+    });
 
-  const handleSendFile = useCallback(async () => {
-    if (!file) return;
-    try {
-      await sendFile(file);
-    } catch (err) {
-      console.error('Failed to send file:', err);
-    }
-  }, [file, sendFile]);
+  const send = () =>
+    run(async () => {
+      if (file) await getShare().sendFile(file);
+    });
 
-  const handleDownloadReceived = useCallback(() => {
-    if (!localReceivedFile) return;
-    const blob = new Blob([localReceivedFile.data], { type: localReceivedFile.type });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = localReceivedFile.name;
-    a.click();
-    URL.revokeObjectURL(url);
-  }, [localReceivedFile]);
+  const started = state !== 'idle' || busy;
+  const received = state === 'complete' ? getShare().getReceivedFile() : null;
+  const shownError = error ?? progress.error;
 
-  const formatBytes = (bytes: number): string => {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  };
-
-  const formatSpeed = (bytesPerSec: number): string => {
-    if (bytesPerSec < 1024) return `${bytesPerSec} B/s`;
-    if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
-    return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
-  };
-
-  const progressPercent =
-    progress.total > 0 ? Math.round((progress.bytes / progress.total) * 100) : 0;
-
-  const renderConnectionStatus = () => {
-    const statusMap: Record<ConnectionState, { label: string; variant: 'default' | 'secondary' | 'destructive' }> = {
-      idle: { label: 'Idle', variant: 'secondary' },
-      'creating-offer': { label: 'Creating Offer...', variant: 'secondary' },
-      'waiting-answer': { label: 'Waiting for Answer', variant: 'secondary' },
-      connecting: { label: 'Connecting...', variant: 'default' },
-      connected: { label: 'Connected', variant: 'default' },
-      receiving: { label: 'Transferring...', variant: 'default' },
-      complete: { label: 'Complete!', variant: 'default' },
-      error: { label: 'Error', variant: 'destructive' },
-    };
-    const s = statusMap[state] ?? { label: state, variant: 'secondary' as const };
-    return <Badge variant={s.variant}>{s.label}</Badge>;
-  };
+  const footer = (
+    <>
+      {shownError && (
+        <div role="alert" className="flex items-start gap-2 text-sm text-destructive">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>{shownError}</span>
+        </div>
+      )}
+      {started && state !== 'complete' && (
+        <Button variant="outline" size="sm" onClick={reset}>
+          {state === 'error' ? 'Start over' : 'Cancel'}
+        </Button>
+      )}
+    </>
+  );
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent
+        className="max-h-[90dvh] overflow-y-auto sm:max-w-lg"
+        // Switching to a chat app to swap codes must not drop the connection
+        onInteractOutside={(e) => {
+          if (started) e.preventDefault();
+        }}
+      >
         <DialogHeader>
-          <DialogTitle>P2P Share</DialogTitle>
+          <DialogTitle>{source ? 'P2P Share' : 'Receive a video'}</DialogTitle>
           <DialogDescription>
-            Share your video directly with another peer via WebRTC (no server).
-            Copy and paste the offer/answer strings to establish a connection.
+            The video goes straight from one browser to the other. Swap two codes over chat or email to
+            connect, and keep both windows open until it is done.
           </DialogDescription>
         </DialogHeader>
 
         <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as 'share' | 'receive')}>
-          <TabsList className="grid w-full grid-cols-2">
-            <TabsTrigger value="share">Share</TabsTrigger>
-            <TabsTrigger value="receive">Receive</TabsTrigger>
-          </TabsList>
+          {source && (
+            <TabsList className="grid w-full grid-cols-2">
+              <TabsTrigger value="share" disabled={started}>
+                Send
+              </TabsTrigger>
+              <TabsTrigger value="receive" disabled={started}>
+                Receive
+              </TabsTrigger>
+            </TabsList>
+          )}
 
           <TabsContent value="share" className="space-y-4">
-            {renderConnectionStatus()}
+            <Badge variant={state === 'error' ? 'destructive' : 'secondary'}>{STATUS[state]}</Badge>
 
-            {state === 'idle' && (
+            {state === 'idle' && source && (
               <div className="flex flex-col gap-3">
-                <p className="text-sm text-muted-foreground">
-                  {file
-                    ? `Ready to share: ${file.name} (${formatBytes(file.size)})`
-                    : 'No file loaded. Please load a video first.'}
-                </p>
-                <Button onClick={handleCreateShareLink} disabled={!file}>
-                  <Link2 className="mr-2 h-4 w-4" />
-                  Create Share Link
+                <p className="text-sm text-muted-foreground">Ready to send: {source.label}</p>
+                {renderPercent !== null ? (
+                  <Spinner>Rendering your edits... {Math.floor(renderPercent)}%</Spinner>
+                ) : (
+                  <Button onClick={createInvite} disabled={busy}>
+                    <Link2 className="mr-2 h-4 w-4" />
+                    Create invite code
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {state === 'creating-offer' && <Spinner>Creating your invite code...</Spinner>}
+
+            {state === 'waiting-answer' && myCode && (
+              <div className="space-y-3">
+                <CodeOutput label="1. Send this invite code to the receiver" code={myCode} />
+                <CodeInput label="2. Paste their reply code" value={theirCode} onChange={setTheirCode} />
+                <Button onClick={connect} disabled={!theirCode.trim() || busy}>
+                  Connect
                 </Button>
               </div>
             )}
 
-            {(state === 'waiting-answer' || state === 'creating-offer') && (
-              <div className="space-y-3">
-                <p className="text-sm text-muted-foreground">
-                  Share this offer string with the receiver:
-                </p>
-                <div className="relative">
-                  <textarea
-                    className="h-32 w-full rounded-md border bg-muted p-2 text-xs font-mono"
-                    value={offerText}
-                    readOnly
-                  />
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="absolute right-2 top-2"
-                    onClick={handleCopyOffer}
-                  >
-                    {copied ? (
-                      <Check className="h-4 w-4" />
-                    ) : (
-                      <Copy className="h-4 w-4" />
-                    )}
-                  </Button>
-                </div>
-                <div>
-                  <Label>Paste the receiver's answer:</Label>
-                  <textarea
-                    className="mt-1 h-16 w-full rounded-md border bg-background p-2 text-xs font-mono"
-                    value={pasteAnswer}
-                    onChange={(e) => setPasteAnswer(e.target.value)}
-                    placeholder="Paste answer SDP here..."
-                  />
-                </div>
-                <div className="flex gap-2">
-                  <Button onClick={handlePasteAnswer} disabled={!pasteAnswer}>
-                    Connect
-                  </Button>
-                  <Button variant="outline" onClick={cleanup}>
-                    Cancel
-                  </Button>
-                </div>
-              </div>
-            )}
-
-            {state === 'connecting' && (
-              <div className="flex items-center justify-center gap-2 py-4">
-                <Loader2 className="h-5 w-5 animate-spin" />
-                <span className="text-sm">Establishing connection...</span>
-              </div>
-            )}
+            {state === 'connecting' && <Spinner>Establishing connection...</Spinner>}
 
             {state === 'connected' && file && (
               <div className="space-y-3">
@@ -351,129 +313,65 @@ export function ShareDialog({ open, onOpenChange, file }: ShareDialogProps) {
                   <Wifi className="h-4 w-4 text-green-500" />
                   <span>Connected! Ready to send.</span>
                 </div>
-                <Button onClick={handleSendFile}>
-                  <FileVideo className="mr-2 h-4 w-4" />
-                  Send {file.name}
+                <Button onClick={send} disabled={busy} className="max-w-full">
+                  <FileVideo className="mr-2 h-4 w-4 shrink-0" />
+                  <span className="truncate">
+                    Send {file.name} ({formatBytes(file.size)})
+                  </span>
                 </Button>
               </div>
             )}
 
-            {(state === 'receiving' || state === 'complete') && (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-sm">
-                  <span>Transfer progress</span>
-                  <span>{progressPercent}%</span>
-                </div>
-                <Progress value={progressPercent} />
-                <div className="flex justify-between text-xs text-muted-foreground">
-                  <span>{formatBytes(progress.bytes)} / {formatBytes(progress.total)}</span>
-                  <span>{formatSpeed(progress.speed)}</span>
-                </div>
-                {state === 'complete' && (
-                  <div className="flex items-center gap-2 text-sm text-green-500">
-                    <Check className="h-4 w-4" />
-                    <span>File sent successfully!</span>
-                  </div>
-                )}
+            {(state === 'receiving' || state === 'complete') && <TransferStatus progress={progress} />}
+            {state === 'complete' && (
+              <div className="flex items-center gap-2 text-sm text-green-500">
+                <Check className="h-4 w-4" />
+                <span>File sent successfully!</span>
               </div>
             )}
+            {footer}
           </TabsContent>
 
           <TabsContent value="receive" className="space-y-4">
-            {renderConnectionStatus()}
+            <Badge variant={state === 'error' ? 'destructive' : 'secondary'}>{STATUS[state]}</Badge>
 
             {state === 'idle' && (
               <div className="space-y-3">
-                <div>
-                  <Label>Paste the sender's offer:</Label>
-                  <textarea
-                    className="mt-1 h-24 w-full rounded-md border bg-background p-2 text-xs font-mono"
-                    value={pasteOffer}
-                    onChange={(e) => setPasteOffer(e.target.value)}
-                    placeholder="Paste offer SDP here..."
-                  />
-                </div>
-                <Button onClick={handleStartReceiving} disabled={!pasteOffer}>
-                  Receive File
+                <CodeInput label="1. Paste the sender's invite code" value={theirCode} onChange={setTheirCode} />
+                <Button onClick={receive} disabled={!theirCode.trim() || busy}>
+                  {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                  Create reply code
                 </Button>
               </div>
             )}
 
-            {state === 'connecting' && answerText && (
+            {state === 'connecting' && myCode && (
               <div className="space-y-3">
-                <p className="text-sm text-muted-foreground">
-                  Send this answer string to the sender:
-                </p>
-                <div className="relative">
-                  <textarea
-                    className="h-24 w-full rounded-md border bg-muted p-2 text-xs font-mono"
-                    value={answerText}
-                    readOnly
-                  />
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="absolute right-2 top-2"
-                    onClick={handleCopyAnswer}
-                  >
-                    {copied ? (
-                      <Check className="h-4 w-4" />
-                    ) : (
-                      <Copy className="h-4 w-4" />
-                    )}
-                  </Button>
-                </div>
-                <div className="flex items-center gap-2 text-sm">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Waiting for sender to start transfer...</span>
-                </div>
+                <CodeOutput label="2. Send this reply code back to the sender" code={myCode} />
+                <Spinner>Waiting for the sender to connect...</Spinner>
               </div>
             )}
 
-            {state === 'receiving' && (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-sm">
-                  <span>Receiving file...</span>
-                  <span>{progressPercent}%</span>
-                </div>
-                <Progress value={progressPercent} />
-                <div className="flex justify-between text-xs text-muted-foreground">
-                  <span>{formatBytes(progress.bytes)} / {formatBytes(progress.total)}</span>
-                  <span>{formatSpeed(progress.speed)}</span>
-                </div>
-              </div>
-            )}
+            {state === 'connected' && <Spinner>Connected! Waiting for the sender to start...</Spinner>}
+            {state === 'receiving' && <TransferStatus progress={progress} />}
 
-            {state === 'complete' && localReceivedFile && (
+            {received && (
               <div className="space-y-3">
                 <div className="flex items-center gap-2 text-sm text-green-500">
                   <Check className="h-4 w-4" />
                   <span>File received!</span>
                 </div>
                 <div className="rounded-md border p-3">
-                  <p className="text-sm font-medium">{localReceivedFile.name}</p>
-                  <p className="text-xs text-muted-foreground">
-                    {formatBytes(localReceivedFile.data.byteLength)}
-                  </p>
+                  <p className="break-all text-sm font-medium">{received.name}</p>
+                  <p className="text-xs text-muted-foreground">{formatBytes(received.size)}</p>
                 </div>
-                <Button onClick={handleDownloadReceived}>
+                <Button onClick={() => downloadBlob(received, received.name)}>
                   <Download className="mr-2 h-4 w-4" />
-                  Download Received File
+                  Download
                 </Button>
               </div>
             )}
-
-            {state === 'complete' && !localReceivedFile && (
-              <div className="space-y-3">
-                <div className="flex items-center gap-2 text-sm text-green-500">
-                  <Check className="h-4 w-4" />
-                  <span>Transfer completed!</span>
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  File data received. Save it to process.
-                </p>
-              </div>
-            )}
+            {footer}
           </TabsContent>
         </Tabs>
       </DialogContent>

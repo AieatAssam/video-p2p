@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import App from '../src/App';
 
 describe('App', () => {
@@ -18,9 +18,15 @@ describe('App', () => {
     expect(screen.getByText(/drop.*video.*here/i)).toBeInTheDocument();
   });
 
+  it('lets someone receive a video without loading one first', () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /receive a video/i }));
+    expect(screen.getByLabelText(/paste the sender's invite code/i)).toBeInTheDocument();
+  });
+
   it('shows effect descriptions', () => {
     render(<App />);
-    expect(screen.getByText(/20\+ Effects/i)).toBeInTheDocument();
+    expect(screen.getByText(/12 Effects/i)).toBeInTheDocument();
     expect(screen.getByText(/P2P Share/i)).toBeInTheDocument();
   });
 });

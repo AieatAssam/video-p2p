@@ -1,5 +1,77 @@
 import { describe, it, expect } from 'vitest';
-import { type EffectInput, type EffectType } from '../../src/lib/effects';
+import {
+  defaultEffectParams,
+  getCropRect,
+  getOutputSize,
+  getSpeed,
+  type EffectInput,
+  type EffectType,
+} from '../../src/lib/effects';
+import { colorMatrix } from '../../src/lib/effect-renderer';
+import { resample } from '../../src/lib/webcodecs-pipeline';
+
+const HD = { width: 1920, height: 1080 };
+
+describe('output size', () => {
+  it('keeps the source size for untouched crop and resize effects', () => {
+    const effects: EffectInput[] = [
+      { type: 'crop', params: defaultEffectParams('crop', HD) },
+      { type: 'resize', params: defaultEffectParams('resize', HD) },
+    ];
+    expect(getOutputSize(effects, HD)).toEqual(HD);
+    expect(getOutputSize([], HD)).toEqual(HD);
+  });
+
+  it('follows the crop, and stays inside the frame', () => {
+    const crop: EffectInput = { type: 'crop', params: { x: 1800, y: 0, width: 640, height: 480 } };
+    expect(getCropRect([crop], HD)).toEqual({ x: 1800, y: 0, width: 120, height: 480 });
+    expect(getOutputSize([crop], HD)).toEqual({ width: 120, height: 480 });
+  });
+
+  it('derives height from width when keeping the aspect ratio', () => {
+    const params = { width: 640, height: 9999, keepAspect: true };
+    expect(getOutputSize([{ type: 'resize', params }], HD)).toEqual({ width: 640, height: 360 });
+    expect(getOutputSize([{ type: 'resize', params: { ...params, keepAspect: false } }], HD).height).toBe(10000);
+  });
+
+  it('is always even and never zero', () => {
+    expect(getOutputSize([], { width: 641, height: 361 })).toEqual({ width: 642, height: 362 });
+    const empty: EffectInput = { type: 'crop', params: { x: 0, y: 0, width: 0, height: 0 } };
+    expect(getOutputSize([empty], HD)).toEqual(HD);
+  });
+});
+
+describe('speed', () => {
+  it('defaults to 1 and ignores nonsense', () => {
+    expect(getSpeed([])).toBe(1);
+    expect(getSpeed([{ type: 'speed', params: { factor: 2 } }])).toBe(2);
+    expect(getSpeed([{ type: 'speed', params: { factor: 0 } }])).toBe(1);
+  });
+});
+
+describe('colorMatrix (used where the browser has no canvas filter)', () => {
+  it('is the identity at neutral values', () => {
+    const neutral = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0];
+    for (const op of [
+      { kind: 'brightness', amount: 1 },
+      { kind: 'contrast', amount: 1 },
+      { kind: 'saturate', amount: 1 },
+      { kind: 'sepia', amount: 0 },
+      { kind: 'hue-rotate', amount: 0 },
+    ] as const) {
+      colorMatrix(op).forEach((v, i) => expect(v).toBeCloseTo(neutral[i]));
+    }
+  });
+});
+
+describe('resample', () => {
+  const ramp = Float32Array.from({ length: 10 }, (_, i) => i);
+  it('copies at step 1, interpolates below and averages above', () => {
+    expect([...resample(ramp, 2, 1, 3)]).toEqual([2, 3, 4]);
+    expect([...resample(ramp, 2, 0.5, 3)]).toEqual([2, 2.5, 3]);
+    expect([...resample(ramp, 2, 2, 3)]).toEqual([2.5, 4.5, 6.5]);
+  });
+});
 
 describe('Effects module', () => {
   describe('EffectType', () => {

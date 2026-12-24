@@ -1,21 +1,7 @@
 /**
- * Pipeline selection — always routes to WebCodecs (Canvas2D + MediaRecorder).
- *
- * ffmpeg.wasm was removed: it doesn't work on WebKit (Safari) even after
- * extensive debugging, and the browser-native pipeline handles all effects
- * via Canvas2D compositing with GPU-accelerated video decode.
+ * Logs what this browser can decode in hardware, for the debug panel.
  */
-import type { EffectInput } from '@/lib/effects';
 import type { LogEntry } from '@/types';
-
-export type PipelineType = 'webcodecs';
-
-export interface PipelineDecision {
-  pipeline: PipelineType;
-  reason: string;
-  forcedBy: string[];
-  audioHandling: 'preserved' | 'dropped';
-}
 
 /** Hardware acceleration probe result */
 export interface AccelerationProbe {
@@ -26,29 +12,6 @@ export interface AccelerationProbe {
   gpu: string;
   webgpu: boolean;
   codecDetails: Record<string, string>;
-}
-
-/** Codec information from file probe */
-export type FileCodecProbe = { codec: string; hw: boolean }[];
-
-/**
- * Selects the pipeline for export. Since ffmpeg was removed, always
- * returns webcodecs. Audio handling: dropped (MediaRecorder captures
- * canvas only — no audio track).
- */
-export function selectPipeline(
-  _effects: EffectInput[],
-  format: string,
-  _hasAudio: boolean,
-  _probeCache?: AccelerationProbe | null,
-  _fileCodecProbe?: FileCodecProbe
-): PipelineDecision {
-  return {
-    pipeline: 'webcodecs',
-    reason: `Browser-native WebCodecs pipeline (${format})`,
-    forcedBy: [],
-    audioHandling: 'dropped',
-  };
 }
 
 /**
@@ -145,20 +108,4 @@ export async function runAccelerationProbe(
   );
 
   return probe;
-}
-
-/**
- * Probes a file's codec to determine hardware acceleration support.
- */
-export function probeFileAcceleration(
-  video: HTMLVideoElement,
-  probe: AccelerationProbe
-): FileCodecProbe {
-  const results: FileCodecProbe = [];
-  // Simple heuristic: check video metadata
-  if (video.videoWidth > 0) {
-    // Most browsers use H.264 for MP4
-    results.push({ codec: 'h264', hw: probe.h264 });
-  }
-  return results;
 }
