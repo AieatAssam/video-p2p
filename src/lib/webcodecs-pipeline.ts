@@ -30,7 +30,7 @@ import type { LogEntry } from '@/types';
 type AddLog = (level: LogEntry['level'], message: string) => void;
 
 const MAX_FPS = 60;
-/** Decode this much extra before each audio chunk, so codecs warm up unheard. */
+/** Decode this much extra around the audio, so codecs warm up unheard. */
 const AUDIO_PREROLL = 0.1;
 const AUDIO_CHUNK_SECONDS = 1;
 /** Upper bound on decoded frames held in memory while reversing. */
@@ -112,7 +112,11 @@ export async function exportVideo(options: ExportOptions): Promise<Blob> {
     if (!ctx) throw new Error('Could not create a canvas for rendering.');
 
     output = new Output({ format: new Mp4OutputFormat({ fastStart: 'in-memory' }), target: new BufferTarget() });
-    const videoSource = new CanvasSource(canvas, { codec, quality: new Quality('high') });
+    const videoSource = new CanvasSource(canvas, {
+      codec,
+      quality: new Quality('high'),
+      onEncodedPacket: (_packet, meta) => fixSafariColorRange(meta),
+    });
     output.addVideoTrack(videoSource, { frameRate: fps });
 
     const audioTrack = await input.getPrimaryAudioTrack();
@@ -142,6 +146,7 @@ export async function exportVideo(options: ExportOptions): Promise<Blob> {
       if (!audio) return;
       const { sink, source, inputRate, outputRate, channels } = audio;
       const step = (inputRate / outputRate) * speed;
+      const reader = new AudioReader(sink, trimStart, trimEnd, inputRate, channels, reversed);
       const totalSamples = Math.round(duration * outputRate);
       const chunkSize = outputRate * AUDIO_CHUNK_SECONDS;
       for (let start = 0; start < totalSamples; start += chunkSize) {
@@ -150,7 +155,7 @@ export async function exportVideo(options: ExportOptions): Promise<Blob> {
         // Input positions this chunk covers, counted in input samples
         const from = reversed ? trimEnd * inputRate - (start + length) * step : trimStart * inputRate + start * step;
         const first = Math.floor(from) - 1;
-        const pcm = await readSamples(sink, first, Math.ceil(length * step) + 4, inputRate, channels);
+        const pcm = await reader.read(first, Math.ceil(length * step) + 4);
         const buffer = new AudioBuffer({ length, numberOfChannels: channels, sampleRate: outputRate });
         pcm.forEach((data, c) => {
           const out = resample(data, from - first, step, length);
@@ -159,6 +164,7 @@ export async function exportVideo(options: ExportOptions): Promise<Blob> {
         });
         await source.add(buffer);
       }
+      await reader.close();
       source.close();
     };
 
@@ -174,6 +180,15 @@ export async function exportVideo(options: ExportOptions): Promise<Blob> {
   } finally {
     input.dispose();
   }
+}
+
+/**
+ * Safari encodes standard limited-range video but describes it as full-range,
+ * which makes players show it washed out. Correct the label before it is saved.
+ */
+function fixSafariColorRange(meta: EncodedVideoChunkMetadata | undefined) {
+  const colorSpace = meta?.decoderConfig?.colorSpace;
+  if (colorSpace?.fullRange && navigator.vendor.startsWith('Apple')) colorSpace.fullRange = false;
 }
 
 /** Yields one drawable source frame per requested time. Times are monotonic. */
@@ -250,23 +265,64 @@ async function prepareAudio(track: InputAudioTrack, addLog: AddLog) {
   };
 }
 
-/** Decodes `length` samples from sample index `first`; gaps come out silent. */
-async function readSamples(
-  sink: AudioBufferSink,
-  first: number,
-  length: number,
-  rate: number,
-  channels: number
-): Promise<Float32Array<ArrayBuffer>[]> {
-  const pcm = Array.from({ length: channels }, () => new Float32Array(length));
-  for await (const { buffer, timestamp } of sink.buffers(first / rate - AUDIO_PREROLL, (first + length) / rate)) {
-    const at = Math.round(timestamp * rate) - first;
-    const skip = Math.max(0, -at);
-    const count = Math.min(buffer.length - skip, length - at - skip);
-    if (count <= 0) continue;
-    mixDown(buffer, channels).forEach((data, c) => pcm[c].set(data.subarray(skip, skip + count), at + skip));
+/**
+ * Random access to decoded audio, by sample index in the source; gaps read as
+ * silence. The track is decoded in a single pass, because restarting a decoder
+ * partway through leaves an audible click.
+ *
+ * Forward reads drop audio once it is used. Backward reads keep all of it.
+ */
+class AudioReader {
+  private decoded: { at: number; length: number; channels: Float32Array[] }[] = [];
+  private buffers: AsyncGenerator<{ buffer: AudioBuffer; timestamp: number }, void, unknown>;
+  private done = false;
+
+  constructor(
+    sink: AudioBufferSink,
+    start: number,
+    end: number,
+    private rate: number,
+    private channels: number,
+    private backward: boolean
+  ) {
+    this.buffers = sink.buffers(start - AUDIO_PREROLL, end + AUDIO_PREROLL);
   }
-  return pcm;
+
+  async read(first: number, length: number): Promise<Float32Array[]> {
+    const end = first + length;
+    while (!this.done && (this.decoded.length === 0 || this.decodedEnd() < end)) {
+      const next = await this.buffers.next();
+      if (next.done) {
+        this.done = true;
+        break;
+      }
+      const { buffer, timestamp } = next.value;
+      this.decoded.push({
+        at: Math.round(timestamp * this.rate),
+        length: buffer.length,
+        channels: mixDown(buffer, this.channels),
+      });
+    }
+    if (!this.backward) this.decoded = this.decoded.filter((b) => b.at + b.length > first);
+
+    const pcm = Array.from({ length: this.channels }, () => new Float32Array(length));
+    for (const block of this.decoded) {
+      const from = Math.max(first, block.at);
+      const to = Math.min(end, block.at + block.length);
+      if (from >= to) continue;
+      block.channels.forEach((data, c) => pcm[c].set(data.subarray(from - block.at, to - block.at), from - first));
+    }
+    return pcm;
+  }
+
+  private decodedEnd() {
+    const last = this.decoded[this.decoded.length - 1];
+    return last.at + last.length;
+  }
+
+  async close() {
+    await this.buffers.return();
+  }
 }
 
 /** Folds 5.1/7.1 into stereo, so dialogue in the center channel is kept. */

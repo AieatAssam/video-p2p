@@ -422,32 +422,22 @@ async function generateThumbnailsFromVideo(
   if (!ctx) return urls;
 
   for (let i = 0; i < THUMB_COUNT; i++) {
-    const seekTime = (i / (THUMB_COUNT - 1)) * (duration - 0.1);
+    // Not exactly 0: without a real seek the first frame can still be blank
+    const seekTime = Math.max(0.01, (i / (THUMB_COUNT - 1)) * (duration - 0.1));
 
     try {
-      if (i === 0) {
-        // Frame 0: video is already at position 0, just wait for a decoded frame
-        await new Promise<void>((resolve) => {
-          const check = () => {
-            if (video.readyState >= 2) requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-            else requestAnimationFrame(check);
-          };
-          check();
-        });
-      } else {
-        // Seek and wait for seeked event — NEVER short-circuit on Math.abs(),
-        // that skips frame decoding and leaves readyState at 1.
-        await new Promise<void>((resolve, reject) => {
-          const timeout = setTimeout(() => reject(new Error('seek timeout')), 5000);
-          const onSeeked = () => {
-            clearTimeout(timeout);
-            video.removeEventListener('seeked', onSeeked);
-            requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-          };
-          video.addEventListener('seeked', onSeeked, { once: true });
-          video.currentTime = seekTime;
-        });
-      }
+      // Seek and wait for seeked event — NEVER short-circuit on Math.abs(),
+      // that skips frame decoding and leaves readyState at 1.
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('seek timeout')), 5000);
+        const onSeeked = () => {
+          clearTimeout(timeout);
+          video.removeEventListener('seeked', onSeeked);
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        };
+        video.addEventListener('seeked', onSeeked, { once: true });
+        video.currentTime = seekTime;
+      });
     } catch {
       continue;
     }

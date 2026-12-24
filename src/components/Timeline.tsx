@@ -264,7 +264,7 @@ export function Timeline({
           onLog?.('info', `⏪ Slider seek to ${v.toFixed(1)}s`);
           onSeek(v);
         }}
-        className="w-full"
+        className="my-1.5 w-full"
       />
     </div>
   );

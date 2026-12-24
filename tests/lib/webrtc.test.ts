@@ -115,7 +115,9 @@ describe('WebRTCShare', () => {
     const received = receiver.getReceivedFile()!;
     expect(received.name).toBe('clip.mp4');
     expect(received.type).toBe('video/mp4');
-    expect(Buffer.from(await received.arrayBuffer()).equals(bytes)).toBe(true);
+    const got = new Uint8Array(await received.arrayBuffer());
+    expect(got.length).toBe(bytes.length);
+    expect(got.every((byte, i) => byte === bytes[i])).toBe(true);
     expect(sender.getState()).toBe('complete');
     expect(receiver.getState()).toBe('complete');
   });

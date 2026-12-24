@@ -158,7 +158,7 @@ function TransferStatus({ progress }: { progress: TransferProgress }) {
 
 export function ShareDialog({ open, onOpenChange, source }: ShareDialogProps) {
   const { state, progress, getShare } = useWebRTCShare();
-  const [activeTab, setActiveTab] = useState<'share' | 'receive'>(source ? 'share' : 'receive');
+  const [activeTab, setActiveTab] = useState<'share' | 'receive' | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [renderPercent, setRenderPercent] = useState<number | null>(null);
   const [myCode, setMyCode] = useState('');
@@ -171,6 +171,7 @@ export function ShareDialog({ open, onOpenChange, source }: ShareDialogProps) {
     abortRef.current?.abort();
     abortRef.current = null;
     getShare().cleanup();
+    setActiveTab(null);
     setFile(null);
     setRenderPercent(null);
     setMyCode('');
@@ -201,6 +202,12 @@ export function ShareDialog({ open, onOpenChange, source }: ShareDialogProps) {
       }
     }
   }, []);
+
+  const startOver = () => {
+    const tab = activeTab;
+    reset();
+    setActiveTab(tab);
+  };
 
   const createInvite = () =>
     run(async (signal) => {
@@ -240,7 +247,7 @@ export function ShareDialog({ open, onOpenChange, source }: ShareDialogProps) {
         </div>
       )}
       {started && state !== 'complete' && (
-        <Button variant="outline" size="sm" onClick={reset}>
+        <Button variant="outline" size="sm" onClick={startOver}>
           {state === 'error' ? 'Start over' : 'Cancel'}
         </Button>
       )}
@@ -264,7 +271,7 @@ export function ShareDialog({ open, onOpenChange, source }: ShareDialogProps) {
           </DialogDescription>
         </DialogHeader>
 
-        <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as 'share' | 'receive')}>
+        <Tabs value={activeTab ?? (source ? 'share' : 'receive')} onValueChange={(v) => setActiveTab(v as 'share' | 'receive')}>
           {source && (
             <TabsList className="grid w-full grid-cols-2">
               <TabsTrigger value="share" disabled={started}>
