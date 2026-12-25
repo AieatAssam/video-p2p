@@ -113,10 +113,10 @@ function CodeInput({
   onChange: (value: string) => void;
 }) {
   return (
-    <label className="block space-y-1">
+    <label className="block">
       <span className="text-sm font-medium">{label}</span>
       <textarea
-        className="h-24 w-full rounded-md border bg-background p-2 text-xs font-mono"
+        className="mt-1 h-24 w-full rounded-md border bg-background p-2 text-xs font-mono"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder="Paste the code here..."

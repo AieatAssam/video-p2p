@@ -364,7 +364,7 @@ export function Editor({ initialFile }: { initialFile: File | null }) {
 
       {/* Processing status bar */}
       {isProcessing && processingStatus && (
-        <div className="flex-shrink-0 border-t border-border bg-card/80 px-4 py-2 backdrop-blur-sm">
+        <div className="shrink-0 border-t border-border bg-card/80 px-4 py-2 backdrop-blur-xs">
           <div className="flex items-center gap-3">
             <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />
             <span className="text-xs font-medium text-foreground/80">{processingStatus}</span>
