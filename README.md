@@ -33,7 +33,7 @@ Effects are organized into three categories in the sidebar:
 | Layer | Technology |
 |-------|-----------|
 | Framework | React 19 + TypeScript |
-| Build | Vite 6 |
+| Build | Vite 8 |
 | Styling | Tailwind CSS + shadcn/ui |
 | Video Engine | WebCodecs + Canvas2D, with [Mediabunny](https://mediabunny.dev) for file formats |
 | P2P | Raw WebRTC (RTCPeerConnection + RTCDataChannel) |
