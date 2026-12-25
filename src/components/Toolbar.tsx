@@ -29,7 +29,7 @@ export function Toolbar({
   return (
     <div
       className={cn(
-        'flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 rounded-lg border bg-card p-2 shadow-sm',
+        'flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 rounded-lg border bg-card p-2 shadow-xs',
         className
       )}
     >

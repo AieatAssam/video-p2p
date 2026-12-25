@@ -295,7 +295,7 @@ export function Preview({
 
       {/* Overlay controls */}
       {src && (
-        <div className="absolute bottom-0 left-0 right-0 flex items-center gap-2 bg-gradient-to-t from-black/70 to-transparent p-3">
+        <div className="absolute bottom-0 left-0 right-0 flex items-center gap-2 bg-linear-to-t from-black/70 to-transparent p-3">
           <Button
             variant="ghost"
             size="icon"

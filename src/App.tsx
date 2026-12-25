@@ -56,11 +56,11 @@ function App() {
               Receive a video
             </Button>
             <div className="grid grid-cols-2 gap-3 text-xs text-muted-foreground">
-              <div className="rounded-lg border border-border p-3 text-left space-y-1">
+              <div className="rounded-lg border border-border p-3 text-left">
                 <span className="text-foreground font-medium block">🎬 12 Effects</span>
                 <span>Crop, blur, chroma key, text overlay, glitch, color grade & more</span>
               </div>
-              <div className="rounded-lg border border-border p-3 text-left space-y-1">
+              <div className="rounded-lg border border-border p-3 text-left">
                 <span className="text-foreground font-medium block">🔗 P2P Share</span>
                 <span>Send edited videos directly browser-to-browser via WebRTC</span>
               </div>
